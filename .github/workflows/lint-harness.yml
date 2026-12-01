@@ -535,7 +535,7 @@ jobs:
       # exits 1 requires an actual build. The SKIPPED half returns before any
       # build, and the InspectCode wiring check reads the tool manifest rather
       # than the restored tool, so no `dotnet tool restore` is needed here.
-      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: '8.0.x'
 
