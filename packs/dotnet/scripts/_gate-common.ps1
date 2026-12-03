@@ -155,6 +155,28 @@ function Resolve-BuildTarget {
     throw 'No .sln, .slnx, or .csproj found in this repository.'
 }
 
+function Get-TestFilterArguments {
+    <#
+      The dotnet test switch that selects a trait category, for this project's runner.
+
+      --filter-trait is the Microsoft.Testing.Platform switch (xUnit v3). VSTest
+      (xUnit v2 and most other frameworks) rejects it with MSB1001, and --filter is
+      the reverse: VSTest's switch, which MTP rejects with exit 5. The project file
+      decides which runner it uses, so the flag follows the project, not the repo.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Project,
+        [Parameter(Mandatory)][string]$Category
+    )
+
+    $text = Get-Content -LiteralPath $Project -Raw
+    $usesMtp = $text -match '<UseMicrosoftTestingPlatformRunner>\s*true\s*</UseMicrosoftTestingPlatformRunner>' `
+        -or $text -match 'PackageReference\s+Include="xunit\.v3'
+
+    if ($usesMtp) { return @('--filter-trait', "Category=$Category") }
+    return @('--filter', "Category=$Category")
+}
+
 function Get-TestProjects {
     <#
       Every test project in the repo, so a gate can run them ONE AT A TIME.
