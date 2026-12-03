@@ -126,7 +126,7 @@ try {
         $name = Split-Path $target -Leaf
         Write-Host "Property tests: $name (Category=$Category)..."
 
-        $output = dotnet test $target --filter "Category=$Category" --verbosity minimal 2>&1 | ForEach-Object { $_.ToString() }
+        $output = dotnet test $target --filter-trait "Category=$Category" --verbosity minimal 2>&1 | ForEach-Object { $_.ToString() }
         $exitCode = $LASTEXITCODE
         $output | ForEach-Object { Write-Host $_ }
 
@@ -151,7 +151,7 @@ try {
         foreach ($u in $unreadable) { Write-Host "  $u" }
         Write-Host '  Nothing accounts for the missing tests - a build error, a crashed test host,'
         Write-Host '  or an assembly that could not be discovered.'
-        Write-Host "  Run it directly to see why: dotnet test <project> --filter `"Category=$Category`""
+        Write-Host "  Run it directly to see why: dotnet test <project> --filter-trait `"Category=$Category`""
         exit 1
     }
 
