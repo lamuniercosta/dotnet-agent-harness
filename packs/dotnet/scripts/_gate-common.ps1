@@ -249,34 +249,38 @@ function Get-TestRunOutcome {
       not separate those. Failing closed is the only reading that cannot hide a
       failure behind "nothing to verify".
 
-      This does drop an accommodation for runners that supposedly exit non-zero
-      when a filter matches nothing. That claim was inherited and never verified;
-      the SDKs this targets exit 0, checked directly. If one does not, the gate
-      says GATE COULD NOT RUN with remediation rather than silently skipping -
-      loud and wrong beats quiet and wrong.
+      Microsoft.Testing.Platform exits 8 when a filter matches nothing
+      (https://learn.microsoft.com/en-us/dotnet/core/testing/microsoft-testing-platform-exit-codes).
+      That is "nothing to verify", not a crashed host, so exit 8 with zero
+      executed tests is NothingMatched. Any other non-zero exit with zero
+      executed tests stays Inconclusive.
 
-      Counting executed tests, rather than trusting the "no test matches" line, is
-      what makes this correct on a solution with more than one test assembly. With
-      two test projects, the one without matching tests prints that line while the
-      other runs its tests normally - and matching the line alone reported SKIPPED
-      while property tests had demonstrably passed. Two or more test assemblies is
-      the ordinary shape of a .NET solution, so that read the gate as permanently
-      skipped for most consumers.
+      Counting executed tests, rather than trusting a no-match line, is what
+      makes this correct on a solution with more than one test assembly. With
+      two test projects, the one without matching tests prints that line while
+      the other runs its tests normally - and matching the line alone reported
+      SKIPPED while property tests had demonstrably passed. Two or more test
+      assemblies is the ordinary shape of a .NET solution, so that read the
+      gate as permanently skipped for most consumers.
 
-      A run that matched nothing prints no summary line at all, which is why zero
-      executed is not by itself enough to conclude either way.
+      A VSTest run that matched nothing prints no summary line at all, which is
+      why zero executed is not by itself enough to conclude either way. MTP
+      always prints a summary (`succeeded` / `failed` / `skipped`) plus
+      "Zero tests ran", and uses exit 8 for the same case.
 
-      Counts Passed + Failed rather than Total, for two reasons:
+      Counts executed (Passed/Failed or succeeded/failed) rather than Total,
+      for two reasons:
 
       Total includes SKIPPED tests, so a suite where every property test carries
       [Fact(Skip = "...")] would report "2 tests executed" having run no test
       body at all - the same vacuous pass this function exists to prevent.
 
-      And it reads both summary formats. The current one is a single line
-      ("Failed: 0, Passed: 2, Skipped: 0, Total: 2"); older VSTest output breaks
-      the counts across lines under a "Total tests: N" heading, which a Total-only
-      match misses entirely - turning a healthy run into Unknown, and a healthy
-      repo into exit 1.
+      And it reads both summary formats. VSTest is a single line
+      ("Failed: 0, Passed: 2, Skipped: 0, Total: 2") or the older layout that
+      breaks the counts across lines under a "Total tests: N" heading. MTP
+      prints lowercase labels on separate lines (`failed: 0` / `succeeded: 2`
+      / `skipped: 0`). A Passed/Failed-only match misses MTP entirely -
+      turning a healthy run into Unknown, and a healthy repo into exit 1.
     #>
     param(
         [string[]]$Output,
@@ -294,17 +298,24 @@ function Get-TestRunOutcome {
         # count; requiring the colon skips them. Both labels are summed so the
         # legacy VSTest layout, which spreads them over separate lines under a
         # "Total tests:" heading, reads the same as the current one-line summary.
-        foreach ($m in [regex]::Matches($line, '\b(?:Passed|Failed):\s*(\d+)')) {
+        # MTP uses lowercase `succeeded` / `failed` on their own lines.
+        foreach ($m in [regex]::Matches($line, '(?i)\b(?:Passed|Failed|succeeded):\s*(\d+)')) {
             $executed += [int]$m.Groups[1].Value
         }
-        foreach ($m in [regex]::Matches($line, '\bSkipped:\s*(\d+)')) {
+        foreach ($m in [regex]::Matches($line, '(?i)\bSkipped:\s*(\d+)')) {
             $skipped += [int]$m.Groups[1].Value
         }
         if ($line -match 'No test matches the given testcase filter') { $noMatch = $true }
+        if ($line -match 'Zero tests ran') { $noMatch = $true }
     }
 
     if ($executed -gt 0) {
         return [PSCustomObject]@{ Outcome = 'Ran'; Executed = $executed; Skipped = $skipped }
+    }
+
+    # MTP: filter matched nothing. Documented as exit 8, not a host crash.
+    if ($ExitCode -eq 8) {
+        return [PSCustomObject]@{ Outcome = 'NothingMatched'; Executed = 0; Skipped = $skipped }
     }
 
     # Fail closed. Zero tests executed and a failed process is unexplained no
