@@ -440,6 +440,44 @@ try {
         ($outcome.Outcome -eq 'NothingMatched') `
         "got $($outcome.Outcome) - exit 8 is zero tests matched under Microsoft.Testing.Platform, not an unreadable run"
 
+    # ── Filter switch follows the project's runner ───────────────────────────
+    # --filter-trait is MTP-only and VSTest rejects it (MSB1001), so one switch
+    # for every project breaks whichever runner it is not. The fixture's xUnit v2
+    # VSTest projects went red when this was hard-coded to --filter-trait.
+    $filterDir = Join-Path ([System.IO.Path]::GetTempPath()) ("harness-filter-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $filterDir -Force | Out-Null
+    $repos += $filterDir
+
+    $vstestCsproj = Join-Path $filterDir 'VSTest.csproj'
+    Set-Content -LiteralPath $vstestCsproj -Encoding UTF8 -Value @(
+        '<Project Sdk="Microsoft.NET.Sdk">'
+        '  <ItemGroup><PackageReference Include="xunit" Version="2.9.2" /></ItemGroup>'
+        '</Project>'
+    )
+    Assert-That 'filter: a VSTest (xUnit v2) project gets --filter' `
+        ((Get-TestFilterArguments -Project $vstestCsproj -Category 'Property') -join ' ' -eq '--filter Category=Property') `
+        'MSB1001 rejects --filter-trait on VSTest, which fails the whole property gate'
+
+    $mtpCsproj = Join-Path $filterDir 'Mtp.csproj'
+    Set-Content -LiteralPath $mtpCsproj -Encoding UTF8 -Value @(
+        '<Project Sdk="Microsoft.NET.Sdk">'
+        '  <PropertyGroup><UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner></PropertyGroup>'
+        '</Project>'
+    )
+    Assert-That 'filter: a project on the MTP runner gets --filter-trait' `
+        ((Get-TestFilterArguments -Project $mtpCsproj -Category 'Property') -join ' ' -eq '--filter-trait Category=Property') `
+        'MTP rejects --filter with exit 5, so the verdict would be unreadable'
+
+    $xunitV3Csproj = Join-Path $filterDir 'XunitV3.csproj'
+    Set-Content -LiteralPath $xunitV3Csproj -Encoding UTF8 -Value @(
+        '<Project Sdk="Microsoft.NET.Sdk">'
+        '  <ItemGroup><PackageReference Include="xunit.v3" Version="3.2.2" /></ItemGroup>'
+        '</Project>'
+    )
+    Assert-That 'filter: an xUnit v3 project gets --filter-trait' `
+        ((Get-TestFilterArguments -Project $xunitV3Csproj -Category 'Property') -join ' ' -eq '--filter-trait Category=Property') `
+        'xUnit v3 runs on MTP, so it takes the MTP switch'
+
     # ── Discovery returns an array, even for one project ─────────────────────
     # PowerShell unwraps a one-element array on return, and .Count on the
     # resulting string throws under Set-StrictMode - so a repo with exactly one
