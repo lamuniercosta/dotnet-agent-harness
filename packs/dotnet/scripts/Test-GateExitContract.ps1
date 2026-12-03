@@ -428,6 +428,18 @@ try {
         ($outcome.Outcome -eq 'NothingMatched' -and $outcome.Skipped -eq 2) `
         "got $($outcome.Outcome)/skipped=$($outcome.Skipped) - the remediation differs between the two"
 
+    # Microsoft.Testing.Platform reports "zero tests matched" as exit 8, not as
+    # the VSTest no-match line. Without an exit-8 branch this output is read only
+    # by its text, finds no counts, and lands as Unknown - a gate failure - for a
+    # repo that simply has no property tests, which should be SKIPPED.
+    $mtpZeroRan = @(
+        'Test run summary: Zero tests ran'
+    )
+    $outcome = Get-TestRunOutcome -Output $mtpZeroRan -ExitCode 8
+    Assert-That 'property verdict: MTP exit 8 with zero tests run is NothingMatched' `
+        ($outcome.Outcome -eq 'NothingMatched') `
+        "got $($outcome.Outcome) - exit 8 is zero tests matched under Microsoft.Testing.Platform, not an unreadable run"
+
     # ── Discovery returns an array, even for one project ─────────────────────
     # PowerShell unwraps a one-element array on return, and .Count on the
     # resulting string throws under Set-StrictMode - so a repo with exactly one
