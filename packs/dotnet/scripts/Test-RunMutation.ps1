@@ -1015,11 +1015,13 @@ if /i "%~1"=="stryker" (
 "%STRYKER_STUB_REAL_DOTNET%" %*
 exit /b %ERRORLEVEL%
 '@
+    # No -WindowStyle here: pwsh on Linux and macOS rejects it with exit 64 before the
+    # stub runs, so the gate would see no report. The Windows shim above keeps it.
     $stubSh = @'
 #!/bin/sh
 if [ "$1" = "stryker" ]; then
   shift
-  exec "$STRYKER_STUB_PWSH" -NoProfile -WindowStyle Hidden -File "$STRYKER_STUB_SCRIPT" "$@"
+  exec "$STRYKER_STUB_PWSH" -NoProfile -File "$STRYKER_STUB_SCRIPT" "$@"
 fi
 exec "$STRYKER_STUB_REAL_DOTNET" "$@"
 '@
