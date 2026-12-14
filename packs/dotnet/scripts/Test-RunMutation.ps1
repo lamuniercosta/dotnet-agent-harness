@@ -72,6 +72,12 @@ function Invoke-FixtureGit {
 function Reset-Fixture {
     Invoke-FixtureGit @('reset', '--hard', $script:fixtureBase) | Out-Null
     Invoke-FixtureGit @('clean', '-fdq') | Out-Null
+    # The stryker stub's per-case state lives outside the checkout, so a reset has to
+    # clear it explicitly: one file is the fallback call counter, the other the call log
+    # a selection case counts invocations with.
+    foreach ($stubState in @((Join-Path $script:stubDir 'call-count.txt'), (Join-Path $script:stubDir 'calls.log'))) {
+        Remove-Item -LiteralPath $stubState -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Write-FixtureFile {
@@ -210,7 +216,27 @@ namespace Contoso.UnitTests;
 
 public sealed class ScopeGuardTests
 {
-    public static int Holds() => 1;
+    public static int Holds() => Contoso.Core.ScopeGuard.Holds(1);
+}
+'@
+
+    # Two more test classes, so a change to ScopeGuard.cs selects exactly one of three
+    # and the test-selection cases have a share to fall back on. UnchangedTests reaches
+    # Unchanged and nothing else; OtherTests reaches nothing in Contoso.Core at all.
+    Write-FixtureFile 'tests/Contoso.UnitTests/UnchangedTests.cs' @'
+namespace Contoso.UnitTests;
+
+public sealed class UnchangedTests
+{
+    public static string Describe() => Contoso.Core.Unchanged.Describe(1);
+}
+'@
+    Write-FixtureFile 'tests/Contoso.UnitTests/OtherTests.cs' @'
+namespace Contoso.UnitTests;
+
+public sealed class OtherTests
+{
+    public static int Nothing() => 1;
 }
 '@
 
@@ -265,7 +291,11 @@ function Set-FixtureHarnessConfig {
         # $null (the default) leaves wholeProject out, so -WholeProject auto-detects.
         [AllowNull()][string]$WholeProject = $null,
         # $null (the default) leaves killFileSpanExempt out, so no test class is exempt.
-        [AllowNull()][hashtable]$KillFileSpanExempt = $null
+        [AllowNull()][hashtable]$KillFileSpanExempt = $null,
+        # $null (the default) leaves testSelection out, so the gate reads its default of static.
+        [AllowNull()][string]$TestSelection = $null,
+        # $null (the default) leaves testSelectionFallback out, so the gate reads confirm.
+        [AllowNull()][string]$TestSelectionFallback = $null
     )
 
     $lines = [System.Collections.Generic.List[string]]::new()
@@ -281,6 +311,12 @@ function Set-FixtureHarnessConfig {
     }
     if ($null -ne $Concurrency) {
         $lines.Add("    concurrency: $Concurrency")
+    }
+    if ($null -ne $TestSelection) {
+        $lines.Add("    testSelection: $TestSelection")
+    }
+    if ($null -ne $TestSelectionFallback) {
+        $lines.Add("    testSelectionFallback: $TestSelectionFallback")
     }
     if ($null -ne $WholeProject) {
         $lines.Add("    wholeProject: $WholeProject")
@@ -525,27 +561,275 @@ function Write-KillSpanReport {
     [System.IO.File]::WriteAllText($Path, ($report | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
 }
 
+function New-MutantEntry {
+    <#
+      One mutant of a fixture report. The default location is line 5 of the ScopeGuard.cs
+      the selection cases commit, so a surviving mutant can be mapped to a real span.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Id,
+        [string]$Status = 'Killed',
+        [string]$MutatorName = 'Statement',
+        [string]$Replacement = 'value',
+        [int]$StartLine = 5,
+        [int]$StartColumn = 1,
+        [int]$EndLine = 5,
+        [int]$EndColumn = 20,
+        [bool]$Static = $false,
+        [string]$StatusReason = ''
+    )
+
+    $entry = [ordered]@{
+        id          = $Id
+        status      = $Status
+        mutatorName = $MutatorName
+        replacement = $Replacement
+        location    = [ordered]@{
+            start = [ordered]@{ line = $StartLine; column = $StartColumn }
+            end   = [ordered]@{ line = $EndLine; column = $EndColumn }
+        }
+    }
+    if ($Status -eq 'Killed') { $entry['killedBy'] = @('t1') }
+    if ($Static) { $entry['static'] = $true }
+    if (-not [string]::IsNullOrWhiteSpace($StatusReason)) { $entry['statusReason'] = $StatusReason }
+    return $entry
+}
+
+function Write-MutationSelectionReport {
+    <#
+      A schema-2 report holding the mutants a selection case needs. $Files maps a report
+      file key to its mutant list; every test id a kill names is declared under testFiles,
+      so each killer resolves exactly as a real report's does.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Files,
+        [string]$TestFile = 'tests/Contoso.UnitTests/ScopeGuardTests.cs',
+        [string[]]$TestNames = @('Holds')
+    )
+
+    $tests = [System.Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $TestNames.Count; $i++) {
+        $tests.Add([ordered]@{ id = "t$($i + 1)"; name = "Contoso.UnitTests.ScopeGuardTests.$($TestNames[$i])" })
+    }
+    $fileObject = [ordered]@{}
+    foreach ($key in $Files.Keys) {
+        $fileObject[$key] = [ordered]@{ mutants = @($Files[$key]) }
+    }
+    $report = [ordered]@{
+        schemaVersion = '2'
+        files         = $fileObject
+        testFiles     = [ordered]@{ $TestFile = [ordered]@{ tests = @($tests) } }
+    }
+    [System.IO.File]::WriteAllText($Path, ($report | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+}
+
+function Get-FixtureGeneratedConfig {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    return ((Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json).'stryker-config')
+}
+
+function Assert-Condition {
+    param([string]$Name, [bool]$Condition, [string]$Detail = '')
+
+    $script:checks++
+    if ($Condition) {
+        Write-Host "  ok    $Name"
+        return
+    }
+    $script:failures++
+    Write-Host "  FAIL  $Name$Detail" -ForegroundColor Red
+}
+
+function Assert-PathPresence {
+    param([string]$Name, [string]$Path, [bool]$Expected = $true)
+
+    $script:checks++
+    if ((Test-Path -LiteralPath $Path) -eq $Expected) {
+        Write-Host "  ok    $Name"
+        return
+    }
+    $script:failures++
+    $state = if ($Expected) { 'is missing' } else { 'exists' }
+    Write-Host "  FAIL  $Name - $Path $state" -ForegroundColor Red
+}
+
+function Assert-StrykerCallCount {
+    param([string]$Name, [string]$CallLog, [int]$Expected)
+
+    $script:checks++
+    $actual = if (Test-Path -LiteralPath $CallLog) { @(Get-Content -LiteralPath $CallLog | Where-Object { $_.Trim() }).Count } else { 0 }
+    if ($actual -eq $Expected) {
+        Write-Host "  ok    $Name ($actual Stryker call(s))"
+        return
+    }
+    $script:failures++
+    Write-Host "  FAIL  $Name - $actual Stryker call(s), expected $Expected" -ForegroundColor Red
+    if (Test-Path -LiteralPath $CallLog) {
+        foreach ($line in @(Get-Content -LiteralPath $CallLog)) { Write-Host "           | $line" -ForegroundColor Red }
+    }
+}
+
+function Assert-GeneratedConfig {
+    <#
+      One generated config, checked for the keys a selection case is about: whether the
+      filter is there and what it says, the coverage-analysis mode, and a mutate entry
+      matching a regex. An empty string skips that particular check.
+    #>
+    param(
+        [string]$Name,
+        [string]$Path,
+        [bool]$HasFilter,
+        [string]$Filter = '',
+        [string]$CoverageAnalysis = '',
+        [string]$MutatePattern = ''
+    )
+
+    $script:checks++
+    $problems = [System.Collections.Generic.List[string]]::new()
+    if (-not (Test-Path -LiteralPath $Path)) {
+        $problems.Add("config missing at '$Path'")
+    }
+    else {
+        $config = Get-FixtureGeneratedConfig -Path $Path
+        $filterProperty = $config.PSObject.Properties.Match('test-case-filter')
+        if ($HasFilter) {
+            if ($filterProperty.Count -eq 0) { $problems.Add('test-case-filter is missing') }
+            elseif ($Filter -ne '' -and ([string]$filterProperty[0].Value) -cne $Filter) {
+                $problems.Add("test-case-filter is '$($filterProperty[0].Value)', expected '$Filter'")
+            }
+        }
+        elseif ($filterProperty.Count -gt 0) {
+            $problems.Add("test-case-filter is present ('$($filterProperty[0].Value)')")
+        }
+        if ($CoverageAnalysis -ne '' -and ([string]$config.'coverage-analysis') -ne $CoverageAnalysis) {
+            $problems.Add("coverage-analysis is '$($config.'coverage-analysis')', expected '$CoverageAnalysis'")
+        }
+        if ($MutatePattern -ne '') {
+            $mutate = @($config.mutate)
+            if (-not @($mutate | Where-Object { [string]$_ -match $MutatePattern }).Count) {
+                $problems.Add("no mutate entry matches /$MutatePattern/ (got '$($mutate -join ', ')') ")
+            }
+        }
+    }
+
+    if ($problems.Count -eq 0) {
+        Write-Host "  ok    $Name"
+        return
+    }
+    $script:failures++
+    Write-Host "  FAIL  $Name" -ForegroundColor Red
+    foreach ($problem in $problems) { Write-Host "           - $problem" -ForegroundColor Red }
+}
+
+function Assert-TimingSelection {
+    param(
+        [string]$Name,
+        [string]$Path,
+        [string]$Mode,
+        [string]$VerdictFrom,
+        [int]$Runs,
+        [string]$TopSelection = 'static',
+        [string]$Fallback = 'confirm'
+    )
+
+    $script:checks++
+    $problems = [System.Collections.Generic.List[string]]::new()
+    if (-not (Test-Path -LiteralPath $Path)) {
+        $problems.Add("timing file missing at '$Path'")
+    }
+    else {
+        $timing = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        if (([string]$timing.testSelection) -ne $TopSelection) { $problems.Add("testSelection is '$($timing.testSelection)', expected '$TopSelection'") }
+        if (([string]$timing.testSelectionFallback) -ne $Fallback) { $problems.Add("testSelectionFallback is '$($timing.testSelectionFallback)', expected '$Fallback'") }
+        $selection = $timing.projects[0].selection
+        if ($null -eq $selection) { $problems.Add('the project carries no selection object') }
+        else {
+            if (([string]$selection.mode) -ne $Mode) { $problems.Add("selection.mode is '$($selection.mode)', expected '$Mode'") }
+            if (([string]$selection.verdictFrom) -ne $VerdictFrom) { $problems.Add("selection.verdictFrom is '$($selection.verdictFrom)', expected '$VerdictFrom'") }
+            if (@($selection.runs).Count -ne $Runs) { $problems.Add("selection.runs has $(@($selection.runs).Count) entries, expected $Runs") }
+            if ([int]$selection.selectedClasses -lt 1) { $problems.Add('selection.selectedClasses is not recorded') }
+        }
+    }
+
+    if ($problems.Count -eq 0) {
+        Write-Host "  ok    $Name"
+        return
+    }
+    $script:failures++
+    Write-Host "  FAIL  $Name" -ForegroundColor Red
+    foreach ($problem in $problems) { Write-Host "           - $problem" -ForegroundColor Red }
+}
+
+function Set-FixtureScopeGuardChange {
+    <#
+      The committed ScopeGuard.cs change every selection case diffs against: line 5 holds a
+      real statement, which is where the fixture's surviving mutant sits.
+    #>
+    Write-FixtureFile 'src/Contoso.Core/ScopeGuard.cs' @'
+namespace Contoso.Core;
+
+public static class ScopeGuard
+{
+    public static int Holds(int value) => value > 0 ? value : -value;
+    public static int Clamp(int value) => value < 0 ? 0 : value;
+}
+'@
+    Invoke-FixtureGit @('add', '--', 'src/Contoso.Core/ScopeGuard.cs') | Out-Null
+    Invoke-FixtureGit @('-c', 'user.name=mutation fixture', '-c', 'user.email=fixture@contoso.invalid',
+        '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'fixture diff: ScopeGuard.cs only') | Out-Null
+}
+
+function Get-FixtureScopeGuardSpan {
+    <#
+      The mutate span the gate must build for a mutant on line 5 of the committed
+      ScopeGuard.cs: from the start of line 5 to the start of line 6, in UTF-16 offsets,
+      computed here without the helper under test.
+    #>
+    $text = [System.IO.File]::ReadAllText((Join-Path $script:checkout 'src/Contoso.Core/ScopeGuard.cs'))
+    $chunks = [regex]::Split($text, '(?<=\n)')
+    $start = ($chunks[0..3] -join '').Length
+    $end = ($chunks[0..4] -join '').Length
+    return "ScopeGuard.cs{$start..$end}"
+}
+
 function New-StrykerStubEnvironment {
     <#
-      Child environment for a whole-project invocation whose `dotnet stryker` call
-      is answered by the fixture stub. PATH puts the stub first; STRYKER_STUB_REAL_DOTNET
-      forwards the solution listing Get-TestProjects needs, STRYKER_STUB_REPORT_SRC is the
-      report the stub copies, and STRYKER_STUB_REPORT_DIR is the -O reports directory the
-      script reads back.
+      Child environment for an invocation whose `dotnet stryker` call is answered by the
+      fixture stub. PATH puts the stub first; STRYKER_STUB_REAL_DOTNET forwards the solution
+      listing Get-TestProjects needs. The stub reads the report directory from its own -O
+      argument (STRYKER_STUB_REPORT_DIR stays as the fallback when there is none), copies
+      STRYKER_STUB_REPORT_SRC unless -ReportSequence names one report per call, and appends
+      one line per call to -CallLog so a case can count the runs the gate made.
     #>
     param(
         [Parameter(Mandatory)][string]$OutputRoot,
-        [Parameter(Mandatory)][string]$ReportSource,
+        [string]$ReportSource = '',
+        [string[]]$ReportSequence = @(),
+        [string]$CallLog = '',
         [string]$Project = 'Contoso.Core'
     )
 
     $separator = [System.IO.Path]::PathSeparator
-    return @{
+    $environment = @{
         PATH                     = "$($script:stubDir)$separator$($env:PATH)"
         STRYKER_STUB_REAL_DOTNET = $script:realDotnet
-        STRYKER_STUB_REPORT_SRC  = $ReportSource
+        STRYKER_STUB_PWSH        = $script:pwshPath
+        STRYKER_STUB_SCRIPT      = $script:stubScript
         STRYKER_STUB_REPORT_DIR  = Join-Path (Join-Path $OutputRoot $Project) 'reports'
     }
+    if (-not [string]::IsNullOrWhiteSpace($ReportSource)) {
+        $environment['STRYKER_STUB_REPORT_SRC'] = $ReportSource
+    }
+    if ($ReportSequence.Count -gt 0) {
+        $environment['STRYKER_STUB_REPORT_SEQUENCE'] = $ReportSequence -join $separator
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CallLog)) {
+        $environment['STRYKER_STUB_CALL_LOG'] = $CallLog
+    }
+    return $environment
 }
 
 function Assert-FixtureWiring {
@@ -614,6 +898,7 @@ $repoRoot = Find-RepoRoot -Start $PSScriptRoot
 # because it proves the consumer's real config is one the gate accepts.
 $overlay = [ordered]@{
     'scripts/run-mutation.ps1'    = Join-Path $PSScriptRoot 'run-mutation.ps1'
+    'scripts/_mutation-test-selection.ps1' = Join-Path $PSScriptRoot '_mutation-test-selection.ps1'
     'scripts/_gate-common.ps1'    = Join-Path $PSScriptRoot '_gate-common.ps1'
     'scripts/_harness-config.ps1' = Join-Path $PSScriptRoot '_harness-config.ps1'
 }
@@ -653,21 +938,79 @@ try {
         '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'fixture tooling overlay') | Out-Null
     $script:fixtureBase = (@(Invoke-FixtureGit @('rev-parse', 'HEAD'))[0]).Trim()
 
-    # The stub `dotnet` the whole-project cases put first on the child's PATH. It
-    # answers a `stryker` call by copying the fixture report into the -O reports
-    # directory and any other call (the solution listing Get-TestProjects needs) by
-    # forwarding to the real dotnet recorded here, so project discovery stays real.
+    # The stub `dotnet` every stubbed case puts first on the child's PATH. It hands a
+    # `stryker` call to stryker-stub.ps1, run by the pwsh that runs this suite so the stub
+    # works the same on Windows and Linux without a shell dialect of its own, and forwards
+    # any other call (the solution listing Get-TestProjects needs) to the real dotnet
+    # recorded here, so project discovery stays real.
     $script:realDotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
     if (-not $script:realDotnet) { throw 'no dotnet application on PATH, so the stryker stub cannot forward solution discovery' }
+    $script:pwshPath = (Get-Process -Id $PID).Path
     $script:stubDir = Join-Path $script:work 'stub-bin'
     New-Item -ItemType Directory -Path $script:stubDir -Force | Out-Null
+    $script:stubScript = Join-Path $script:stubDir 'stryker-stub.ps1'
+
+    $stubScriptContent = @'
+param(
+    # The gate calls `dotnet stryker -f <config> -p <project> -O <output dir>`; the named
+    # parameters must be declared here, because pwsh binds -f/-p/-O by name before the
+    # remaining-arguments parameter can see them.
+    [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments,
+    [string]$f = '',
+    [string]$p = '',
+    [string]$O = ''
+)
+
+# Answers one `dotnet stryker` call for the mutation fixture: writes the report this call
+# is told to produce into <output dir>/reports, logs the call so a case can count runs, and
+# exits 1 without a report for the sequence entry `none`.
+$ErrorActionPreference = 'Stop'
+
+$configPath = $f
+$reportDir = $O
+if ([string]::IsNullOrWhiteSpace($reportDir)) { $reportDir = $env:STRYKER_STUB_REPORT_DIR }
+
+$callFile = if (-not [string]::IsNullOrWhiteSpace($env:STRYKER_STUB_CALL_LOG)) {
+    $env:STRYKER_STUB_CALL_LOG
+}
+else {
+    Join-Path $PSScriptRoot 'call-count.txt'
+}
+$callNumber = 1
+if (Test-Path -LiteralPath $callFile) { $callNumber = @(Get-Content -LiteralPath $callFile).Count + 1 }
+Add-Content -LiteralPath $callFile -Value "$callNumber`t$configPath`t$reportDir"
+
+# Real Stryker writes its progress to stdout, so the stub does too: a gate that captures
+# that output as a function's return value, instead of letting it reach the console, fails
+# here rather than only against a real run.
+Write-Output "stryker stub: call $callNumber, project $p"
+
+$source = $null
+if (-not [string]::IsNullOrWhiteSpace($env:STRYKER_STUB_REPORT_SEQUENCE)) {
+    $separator = [string][System.IO.Path]::PathSeparator
+    $sequence = @($env:STRYKER_STUB_REPORT_SEQUENCE.Split([string[]]@($separator), [System.StringSplitOptions]::None))
+    $index = [Math]::Min($callNumber - 1, $sequence.Count - 1)
+    $source = $sequence[$index]
+}
+else {
+    $source = $env:STRYKER_STUB_REPORT_SRC
+}
+
+if ($source -eq 'none') { exit 1 }
+if ([string]::IsNullOrWhiteSpace($source)) { exit 1 }
+
+$reportsDir = Join-Path $reportDir 'reports'
+New-Item -ItemType Directory -Path $reportsDir -Force | Out-Null
+Copy-Item -LiteralPath $source -Destination (Join-Path $reportsDir 'mutation-report.json') -Force
+exit 0
+'@
+    [System.IO.File]::WriteAllText($script:stubScript, ($stubScriptContent -replace "`r?`n", "`r`n"), [System.Text.UTF8Encoding]::new($false))
 
     $stubCmd = @'
 @echo off
 if /i "%~1"=="stryker" (
-  if not exist "%STRYKER_STUB_REPORT_DIR%" mkdir "%STRYKER_STUB_REPORT_DIR%" >nul 2>&1
-  copy /y "%STRYKER_STUB_REPORT_SRC%" "%STRYKER_STUB_REPORT_DIR%\mutation-report.json" >nul
-  exit /b 0
+  "%STRYKER_STUB_PWSH%" -NoProfile -WindowStyle Hidden -File "%STRYKER_STUB_SCRIPT%" %*
+  exit /b %ERRORLEVEL%
 )
 "%STRYKER_STUB_REAL_DOTNET%" %*
 exit /b %ERRORLEVEL%
@@ -675,9 +1018,8 @@ exit /b %ERRORLEVEL%
     $stubSh = @'
 #!/bin/sh
 if [ "$1" = "stryker" ]; then
-  mkdir -p "$STRYKER_STUB_REPORT_DIR"
-  cp "$STRYKER_STUB_REPORT_SRC" "$STRYKER_STUB_REPORT_DIR/mutation-report.json"
-  exit 0
+  shift
+  exec "$STRYKER_STUB_PWSH" -NoProfile -WindowStyle Hidden -File "$STRYKER_STUB_SCRIPT" "$@"
 fi
 exec "$STRYKER_STUB_REAL_DOTNET" "$@"
 '@
@@ -1290,18 +1632,7 @@ $killedInChangedFile,
 
     $diffScopedCoreChange = {
         Set-FixtureHarnessConfig -Exclusions $null
-        Write-FixtureFile 'src/Contoso.Core/ScopeGuard.cs' @'
-namespace Contoso.Core;
-
-public static class ScopeGuard
-{
-    public static int Holds(int value) => value > 0 ? value : -value;
-    public static int Clamp(int value) => value < 0 ? 0 : value;
-}
-'@
-        Invoke-FixtureGit @('add', '--', 'src/Contoso.Core/ScopeGuard.cs') | Out-Null
-        Invoke-FixtureGit @('-c', 'user.name=mutation fixture', '-c', 'user.email=fixture@contoso.invalid',
-            '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'fixture diff: ScopeGuard.cs only') | Out-Null
+        Set-FixtureScopeGuardChange
     }
 
     Assert-MutationCase -Name '31 diff-scoped dry-run mutates only the changed Core file' -Setup $diffScopedCoreChange `
@@ -1364,6 +1695,238 @@ public static class ScopeGuard
             '"Unchanged.cs"',
             '"enabled": false'
         ) -MustNotContain @('SKIPPED', 'more than one candidate')
+
+    # Test selection. The fixture's unit-test project holds three test classes
+    # (ScopeGuardTests, UnchangedTests, OtherTests), of which only ScopeGuardTests can
+    # reach the changed ScopeGuard.cs, so the selector narrows to 1 of 3 and every case
+    # below can see exactly which run produced the verdict.
+    Write-Host ''
+    Write-Host 'Test selection cases:'
+
+    $selectionCoreFile = 'src/Contoso.Core/ScopeGuard.cs'
+    $selectionSurvivor = {
+        param([string]$Status = 'Survived', [bool]$Static = $false)
+        New-MutantEntry -Id '4' -Status $Status -MutatorName 'BinaryOperator' -Replacement '-value' `
+            -StartLine 5 -StartColumn 43 -EndLine 5 -EndColumn 60 -Static $Static
+    }
+
+    $selectionPassReport = Join-Path $script:work 'selection-pass-report.json'
+    Write-MutationSelectionReport -Path $selectionPassReport -Files ([ordered]@{
+            $selectionCoreFile = @(
+                (New-MutantEntry -Id '1'),
+                (New-MutantEntry -Id '2'),
+                (New-MutantEntry -Id '3'),
+                (New-MutantEntry -Id '4'))
+        })
+
+    $selectionFailReport = Join-Path $script:work 'selection-fail-report.json'
+    Write-MutationSelectionReport -Path $selectionFailReport -Files ([ordered]@{
+            $selectionCoreFile = @(
+                (New-MutantEntry -Id '1'),
+                (New-MutantEntry -Id '2'),
+                (New-MutantEntry -Id '3'),
+                (& $selectionSurvivor -Status 'Survived'))
+        })
+
+    $selectionStaticFailReport = Join-Path $script:work 'selection-static-fail-report.json'
+    Write-MutationSelectionReport -Path $selectionStaticFailReport -Files ([ordered]@{
+            $selectionCoreFile = @(
+                (New-MutantEntry -Id '1'),
+                (New-MutantEntry -Id '2'),
+                (New-MutantEntry -Id '3'),
+                (& $selectionSurvivor -Status 'Survived' -Static $true))
+        })
+
+    $selectionConfirmSurvivedReport = Join-Path $script:work 'selection-confirm-survived-report.json'
+    Write-MutationSelectionReport -Path $selectionConfirmSurvivedReport -Files ([ordered]@{
+            $selectionCoreFile = @((& $selectionSurvivor -Status 'Survived'))
+        })
+
+    $selectionConfirmKilledReport = Join-Path $script:work 'selection-confirm-killed-report.json'
+    Write-MutationSelectionReport -Path $selectionConfirmKilledReport -Files ([ordered]@{
+            $selectionCoreFile = @((& $selectionSurvivor -Status 'Killed'))
+        })
+
+    # FAIL for a reason that does not depend on which tests ran: a mutant in a file the
+    # diff never touched. No survivor, so nothing can be settled by running more tests.
+    $selectionNoSurvivorReport = Join-Path $script:work 'selection-no-survivor-report.json'
+    Write-MutationSelectionReport -Path $selectionNoSurvivorReport -Files ([ordered]@{
+            $selectionCoreFile      = @(
+                (New-MutantEntry -Id '1'),
+                (New-MutantEntry -Id '2'))
+            'src/Contoso.Core/Unchanged.cs' = @((New-MutantEntry -Id '3'))
+        })
+
+    $scopeGuardOnlyChange = {
+        Set-FixtureHarnessConfig -Exclusions $null
+        Set-FixtureScopeGuardChange
+    }
+
+    Assert-MutationCase -Name '34 a ScopeGuard.cs change narrows the dry-run config to its one test class' -Setup $scopeGuardOnlyChange `
+        -Arguments @('-DryRun', '-BaseRef', $script:fixtureBase) -ExpectedExit 0 -MustContain @(
+            'Effective test selection: static (fallback on a narrowed FAIL: confirm)',
+            'Test selection for Contoso.Core.csproj: narrowed to 1 of 3 test classes',
+            '"test-case-filter": "FullyQualifiedName~Contoso.UnitTests.ScopeGuardTests"'
+        ) -MustNotContain @('UnchangedTests', 'OtherTests')
+
+    Assert-MutationCase -Name '35 -TestSelection off runs every test' -Setup $scopeGuardOnlyChange `
+        -Arguments @('-DryRun', '-BaseRef', $script:fixtureBase, '-TestSelection', 'off') -ExpectedExit 0 -MustContain @(
+            'Effective test selection: off',
+            'Test selection for Contoso.Core.csproj: full suite - test selection off'
+        ) -MustNotContain @('"test-case-filter"')
+
+    Assert-MutationCase -Name '36 harness testSelection off runs every test' -Setup {
+        Set-FixtureHarnessConfig -Exclusions $null -TestSelection 'off'
+        Set-FixtureScopeGuardChange
+    } -Arguments @('-DryRun', '-BaseRef', $script:fixtureBase) -ExpectedExit 0 -MustContain @(
+        'Effective test selection: off',
+        'Test selection for Contoso.Core.csproj: full suite - test selection off'
+    ) -MustNotContain @('"test-case-filter"')
+
+    Assert-MutationCase -Name '37 an invalid -TestSelection value exits 1 before any config' -Setup $scopeGuardOnlyChange `
+        -Arguments @('-DryRun', '-BaseRef', $script:fixtureBase, '-TestSelection', 'bogus') -ExpectedExit 1 -MustContain @(
+            "invalid -TestSelection value 'bogus'; accepted values are 'static' or 'off'."
+        ) -MustNotContain @('Stryker config for')
+
+    Assert-MutationCase -Name '37b an invalid harness testSelection value exits 1 as a configuration error' -Setup {
+        Set-FixtureHarnessConfig -Exclusions $null -TestSelection 'bogus'
+        Set-FixtureScopeGuardChange
+    } -Arguments @('-DryRun', '-BaseRef', $script:fixtureBase) -ExpectedExit 1 -MustContain @(
+        "invalid mutation configuration in harness.yml gates.mutation.testSelection: must be 'static' or 'off', got 'bogus'"
+    ) -MustNotContain @('Stryker config for')
+
+    Assert-MutationCase -Name '37c an invalid harness testSelectionFallback value exits 1 as a configuration error' -Setup {
+        Set-FixtureHarnessConfig -Exclusions $null -TestSelectionFallback 'bogus'
+        Set-FixtureScopeGuardChange
+    } -Arguments @('-DryRun', '-BaseRef', $script:fixtureBase) -ExpectedExit 1 -MustContain @(
+        "invalid mutation configuration in harness.yml gates.mutation.testSelectionFallback: must be 'confirm' or 'full', got 'bogus'"
+    ) -MustNotContain @('Stryker config for')
+
+    Assert-MutationCase -Name '38 a tracked test-case-filter turns the selection off and flows through' -Setup {
+        Set-FixtureHarnessConfig -Exclusions $null
+        Set-FixtureStrykerConfig -Set @{ 'test-case-filter' = 'FullyQualifiedName~Contoso.UnitTests.OtherTests' }
+        Set-FixtureScopeGuardChange
+    } -Arguments @('-DryRun', '-BaseRef', $script:fixtureBase) -ExpectedExit 0 -MustContain @(
+        'Test selection for Contoso.Core.csproj: full suite - tracked stryker-config sets test-case-filter',
+        '"test-case-filter": "FullyQualifiedName~Contoso.UnitTests.OtherTests"'
+    )
+
+    Assert-MutationCase -Name '39 a changed Core file no test class references runs the whole suite' -Setup {
+        Set-FixtureHarnessConfig -Exclusions $null
+        Add-ChangedPaths -Paths @($coreMarker)
+    } -Arguments @('-DryRun', '-BaseRef', $script:fixtureBase) -ExpectedExit 0 -MustContain @(
+        'Test selection for Contoso.Core.csproj: full suite - no test class references the changed code'
+    ) -MustNotContain @('"test-case-filter"')
+
+    Assert-MutationCase -Name '40 -WholeProject never selects: the whole project is the selection' -Setup {
+        Set-FixtureHarnessConfig -Exclusions @{ 'Contoso.Infrastructure' = $infraReason; 'Contoso.Web' = $webReason }
+    } -Arguments @('-WholeProject', '-Project', 'Contoso.Core', '-DryRun') -ExpectedExit 0 -MustContain @(
+        'Test selection for Contoso.Core.csproj: full suite - whole-project run'
+    ) -MustNotContain @('"test-case-filter"')
+
+    $selectionPassOut = Join-Path $script:work 'selection-pass-out'
+    $selectionPassCalls = Join-Path $script:work 'selection-pass-calls.log'
+    Assert-MutationCase -Name '41 a narrowed PASS is the verdict after one Stryker call' -Setup $scopeGuardOnlyChange `
+        -Arguments @('-BaseRef', $script:fixtureBase, '-OutputRoot', $selectionPassOut) -ExpectedExit 0 -MustContain @(
+            'PASSED',
+            'Test selection for Contoso.Core.csproj: narrowed run PASSED; verdict from the narrowed run',
+            'Test selection: narrowed (1 of 3 test classes), verdict from the narrowed run'
+        ) -MustNotContain @('full-suite rerun', 'FAILED') `
+        -Environment (New-StrykerStubEnvironment -OutputRoot $selectionPassOut -ReportSequence @($selectionPassReport) -CallLog $selectionPassCalls)
+    Assert-StrykerCallCount -Name '41b the narrowed PASS ran Stryker once' -CallLog $selectionPassCalls -Expected 1
+    Assert-PathPresence -Name '41c a narrowed PASS keeps no .narrowed folder' -Path (Join-Path $selectionPassOut 'Contoso.Core.narrowed') -Expected $false
+    Assert-PathPresence -Name '41d a narrowed PASS writes no .confirm folder' -Path (Join-Path $selectionPassOut 'Contoso.Core.confirm') -Expected $false
+    Assert-TimingSelection -Name '41e the timing file records a narrowed verdict' -Path (Join-Path $selectionPassOut 'mutation-timing.json') -Mode 'filtered' -VerdictFrom 'narrowed' -Runs 1
+
+    $selectionConfirmOut = Join-Path $script:work 'selection-confirm-out'
+    $selectionConfirmCalls = Join-Path $script:work 'selection-confirm-calls.log'
+    Assert-MutationCase -Name '42 a narrowed FAIL is confirmed when its survivor also survives every test' -Setup $scopeGuardOnlyChange `
+        -Arguments @('-BaseRef', $script:fixtureBase, '-OutputRoot', $selectionConfirmOut) -ExpectedExit 1 -MustContain @(
+            'FAILED',
+            'Test selection for Contoso.Core.csproj: narrowed FAIL confirmed; all 1 surviving mutant(s) also survive every eligible test',
+            'Test selection: narrowed, FAIL confirmed: 1 surviving mutant(s) also survive every eligible test (coverage-analysis off)'
+        ) -MustNotContain @('full-suite rerun', 'PASSED') `
+        -Environment (New-StrykerStubEnvironment -OutputRoot $selectionConfirmOut -ReportSequence @($selectionFailReport, $selectionConfirmSurvivedReport) -CallLog $selectionConfirmCalls)
+    Assert-StrykerCallCount -Name '42b the confirm pass costs one extra Stryker call' -CallLog $selectionConfirmCalls -Expected 2
+    Assert-PathPresence -Name '42c a confirmed FAIL keeps the confirm output' -Path (Join-Path $selectionConfirmOut 'Contoso.Core.confirm') -Expected $true
+    Assert-PathPresence -Name '42d a confirmed FAIL reruns nothing in full' -Path (Join-Path $selectionConfirmOut 'Contoso.Core.narrowed') -Expected $false
+    Assert-GeneratedConfig -Name '42e the confirm config drops the filter, turns coverage off and mutates the survivor' `
+        -Path (Join-Path $selectionConfirmOut 'Contoso.Core.confirm/stryker-config.json') -HasFilter $false -CoverageAnalysis 'off' `
+        -MutatePattern '^ScopeGuard\.cs\{\d+\.\.\d+\}$'
+    $selectionConfirmConfig = Get-FixtureGeneratedConfig -Path (Join-Path $selectionConfirmOut 'Contoso.Core.confirm/stryker-config.json')
+    $selectionActualSpan = if ($null -eq $selectionConfirmConfig) { '' } else { [string](@($selectionConfirmConfig.mutate)[0]) }
+    $selectionExpectedSpan = Get-FixtureScopeGuardSpan
+    Assert-Condition -Name '42f the confirm mutate span covers the survivor line only' -Condition (-not [string]::IsNullOrEmpty($selectionActualSpan) -and $selectionActualSpan -ceq $selectionExpectedSpan) `
+        -Detail " - expected '$selectionExpectedSpan', got '$selectionActualSpan'"
+    $selectionVerdictMutants = @((Get-Content -LiteralPath (Join-Path $selectionConfirmOut 'Contoso.Core/reports/mutation-report.json') -Raw | ConvertFrom-Json).files.$selectionCoreFile.mutants).Count
+    $selectionConfirmMutants = @((Get-Content -LiteralPath (Join-Path $selectionConfirmOut 'Contoso.Core.confirm/reports/mutation-report.json') -Raw | ConvertFrom-Json).files.$selectionCoreFile.mutants).Count
+    Assert-Condition -Name '42g the verdict report stays the narrowed one' -Condition ($selectionVerdictMutants -eq 4 -and $selectionConfirmMutants -eq 1) `
+        -Detail " - narrowed report has $selectionVerdictMutants mutant(s), confirm report $selectionConfirmMutants"
+    Assert-TimingSelection -Name '42h the timing file records a confirmed verdict' -Path (Join-Path $selectionConfirmOut 'mutation-timing.json') -Mode 'filtered' -VerdictFrom 'confirmed' -Runs 2
+
+    $selectionFullOut = Join-Path $script:work 'selection-full-out'
+    $selectionFullCalls = Join-Path $script:work 'selection-full-calls.log'
+    Assert-MutationCase -Name '43 a kill in the confirm pass reruns the full suite and takes its verdict' -Setup $scopeGuardOnlyChange `
+        -Arguments @('-BaseRef', $script:fixtureBase, '-OutputRoot', $selectionFullOut) -ExpectedExit 0 -MustContain @(
+            'PASSED',
+            'Test selection for Contoso.Core.csproj: narrowed FAIL, full-suite rerun (1 of 1 surviving mutant(s) killed or not reproduced by the full suite)',
+            'Test selection: narrowed FAIL, full-suite rerun gave the verdict (1 of 1 surviving mutant(s) killed or not reproduced by the full suite)'
+        ) -MustNotContain @('FAILED', 'FAIL confirmed') `
+        -Environment (New-StrykerStubEnvironment -OutputRoot $selectionFullOut -ReportSequence @($selectionFailReport, $selectionConfirmKilledReport, $selectionPassReport) -CallLog $selectionFullCalls)
+    Assert-StrykerCallCount -Name '43b the fallback costs two extra Stryker calls' -CallLog $selectionFullCalls -Expected 3
+    Assert-PathPresence -Name '43c the narrowed output is kept beside the full one' -Path (Join-Path $selectionFullOut 'Contoso.Core.narrowed') -Expected $true
+    Assert-GeneratedConfig -Name '43d the full rerun config drops the filter and keeps the coverage mode' `
+        -Path (Join-Path $selectionFullOut 'Contoso.Core/stryker-config.json') -HasFilter $false -CoverageAnalysis 'perTestInIsolation'
+    Assert-GeneratedConfig -Name '43e the narrowed config beside it carried the filter' `
+        -Path (Join-Path $selectionFullOut 'Contoso.Core.narrowed/stryker-config.json') -HasFilter $true
+    Assert-TimingSelection -Name '43f the timing file records a full-run verdict' -Path (Join-Path $selectionFullOut 'mutation-timing.json') -Mode 'filtered' -VerdictFrom 'full' -Runs 3
+
+    $selectionStaticOut = Join-Path $script:work 'selection-static-out'
+    $selectionStaticCalls = Join-Path $script:work 'selection-static-calls.log'
+    Assert-MutationCase -Name '44 a static survivor cannot be confirmed and reruns the full suite' -Setup $scopeGuardOnlyChange `
+        -Arguments @('-BaseRef', $script:fixtureBase, '-OutputRoot', $selectionStaticOut) -ExpectedExit 1 -MustContain @(
+            'full-suite rerun (a surviving mutant is static)'
+        ) -MustNotContain @('FAIL confirmed') `
+        -Environment (New-StrykerStubEnvironment -OutputRoot $selectionStaticOut -ReportSequence @($selectionStaticFailReport, $selectionFailReport) -CallLog $selectionStaticCalls)
+    Assert-StrykerCallCount -Name '44b a static survivor costs one extra Stryker call' -CallLog $selectionStaticCalls -Expected 2
+    Assert-PathPresence -Name '44c a static survivor writes no .confirm folder' -Path (Join-Path $selectionStaticOut 'Contoso.Core.confirm') -Expected $false
+
+    $selectionFallbackOut = Join-Path $script:work 'selection-fallback-full-out'
+    $selectionFallbackCalls = Join-Path $script:work 'selection-fallback-calls.log'
+    Assert-MutationCase -Name '45 testSelectionFallback full reruns the whole project at once' -Setup {
+        Set-FixtureHarnessConfig -Exclusions $null -TestSelectionFallback 'full'
+        Set-FixtureScopeGuardChange
+    } -Arguments @('-BaseRef', $script:fixtureBase, '-OutputRoot', $selectionFallbackOut) -ExpectedExit 0 -MustContain @(
+        'PASSED',
+        'full-suite rerun (testSelectionFallback is full)'
+    ) -MustNotContain @('FAIL confirmed') `
+        -Environment (New-StrykerStubEnvironment -OutputRoot $selectionFallbackOut -ReportSequence @($selectionFailReport, $selectionPassReport) -CallLog $selectionFallbackCalls)
+    Assert-StrykerCallCount -Name '45b fallback full costs one extra Stryker call' -CallLog $selectionFallbackCalls -Expected 2
+    Assert-PathPresence -Name '45c fallback full writes no .confirm folder' -Path (Join-Path $selectionFallbackOut 'Contoso.Core.confirm') -Expected $false
+    Assert-TimingSelection -Name '45d the timing file records the harness fallback' -Path (Join-Path $selectionFallbackOut 'mutation-timing.json') -Mode 'filtered' -VerdictFrom 'full' -Runs 2 -Fallback 'full'
+
+    $selectionNoSurvivorOut = Join-Path $script:work 'selection-no-survivor-out'
+    $selectionNoSurvivorCalls = Join-Path $script:work 'selection-no-survivor-calls.log'
+    Assert-MutationCase -Name '46 a narrowed FAIL with no survivor is the verdict without a rerun' -Setup $scopeGuardOnlyChange `
+        -Arguments @('-BaseRef', $script:fixtureBase, '-OutputRoot', $selectionNoSurvivorOut) -ExpectedExit 1 -MustContain @(
+            'FAILED',
+            'narrowed FAIL with no surviving or uncovered mutant; verdict from the narrowed run',
+            'outside changed files'
+        ) -MustNotContain @('full-suite rerun', 'FAIL confirmed') `
+        -Environment (New-StrykerStubEnvironment -OutputRoot $selectionNoSurvivorOut -ReportSequence @($selectionNoSurvivorReport) -CallLog $selectionNoSurvivorCalls)
+    Assert-StrykerCallCount -Name '46b no survivor costs no extra Stryker call' -CallLog $selectionNoSurvivorCalls -Expected 1
+    Assert-TimingSelection -Name '46c the timing file records the narrowed verdict' -Path (Join-Path $selectionNoSurvivorOut 'mutation-timing.json') -Mode 'filtered' -VerdictFrom 'narrowed' -Runs 1
+
+    $selectionNoReportOut = Join-Path $script:work 'selection-no-report-out'
+    $selectionNoReportCalls = Join-Path $script:work 'selection-no-report-calls.log'
+    Assert-MutationCase -Name '47 a narrowed run with no report falls back to the full suite' -Setup $scopeGuardOnlyChange `
+        -Arguments @('-BaseRef', $script:fixtureBase, '-OutputRoot', $selectionNoReportOut) -ExpectedExit 0 -MustContain @(
+            'PASSED',
+            'full-suite rerun (narrowed run produced no report)'
+        ) -MustNotContain @('FAILED', 'FAIL confirmed') `
+        -Environment (New-StrykerStubEnvironment -OutputRoot $selectionNoReportOut -ReportSequence @('none', $selectionPassReport) -CallLog $selectionNoReportCalls)
+    Assert-StrykerCallCount -Name '47b a reportless narrowed run costs one extra Stryker call' -CallLog $selectionNoReportCalls -Expected 2
+    Assert-TimingSelection -Name '47c the timing file records a full verdict' -Path (Join-Path $selectionNoReportOut 'mutation-timing.json') -Mode 'filtered' -VerdictFrom 'full' -Runs 2
 
 }
 catch {

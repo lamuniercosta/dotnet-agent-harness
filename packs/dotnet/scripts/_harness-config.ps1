@@ -42,6 +42,8 @@ $script:HarnessSchema = @{
     'gates.mutation.maxKillFileSpan'             = 'int'
     'gates.mutation.concurrency'                 = 'int'
     'gates.mutation.wholeProject'                = 'scalar'
+    'gates.mutation.testSelection'               = 'scalar'
+    'gates.mutation.testSelectionFallback'       = 'scalar'
     'gates.mutation.exclusions'                  = 'map'
     'gates.mutation.killFileSpanExempt'          = 'map'
     'gates.mutation.runner'                      = 'scalar'
@@ -90,6 +92,8 @@ function Get-HarnessDefaults {
         'gates.mutation.maxKillFileSpan'             = 15
         'gates.mutation.concurrency'                 = $null   # resolved from the runner core count in run-mutation.ps1
         'gates.mutation.wholeProject'                = $null   # unset: -WholeProject auto-detects, or names the project on the command line
+        'gates.mutation.testSelection'               = 'static'  # static: only the test classes that can reach the changed code
+        'gates.mutation.testSelectionFallback'       = 'confirm' # confirm: settle a narrowed FAIL's survivors before a full rerun
         'gates.mutation.exclusions'                  = @{}
         'gates.mutation.killFileSpanExempt'          = @{}
         'gates.mutation.runner'                      = $null   # unset: stryker-config.json owns the runner choice

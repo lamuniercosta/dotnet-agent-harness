@@ -106,6 +106,24 @@ gates:
     # counts as detected, so over-subscription raises the score dishonestly.
     concurrency: null
 
+    # Which test classes a mutation run starts with. `static` (the default) runs
+    # only the test classes whose files can reach the changed code: capturing
+    # per-test coverage is most of a run's cost, and Stryker applies the filter
+    # at test discovery. The verdict stays the full suite's - a narrowed run can
+    # only score lower, and a narrowed FAIL is settled by testSelectionFallback.
+    # `off` runs every eligible test. A tracked stryker-config.json that sets
+    # `test-case-filter` turns it off too, and that filter flows through
+    # unchanged. scripts/run-mutation.ps1 -TestSelection overrides this key.
+    testSelection: static
+
+    # How a narrowed FAIL is settled before it becomes the verdict. `confirm`
+    # (the default) reruns only the mutants the narrowed run left Survived or
+    # NoCoverage against every eligible test with coverage analysis off, and
+    # falls back to a full run if any of them is killed or cannot be reproduced.
+    # `full` reruns the whole project with every test straight away. A narrowed
+    # PASS needs neither.
+    testSelectionFallback: confirm
+
     # The project `-WholeProject` mutates when the command line names none. `null`
     # auto-detects: the one production project that has an eligible test project
     # and is not excluded. Set it when a repo has more than one, because mutating
