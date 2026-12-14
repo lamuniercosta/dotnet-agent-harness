@@ -388,6 +388,7 @@ pwsh ./packs/dotnet/scripts/Test-ThresholdDocs.ps1     # docs vs harness.yml
 pwsh ./packs/dotnet/scripts/Test-SpecKitExtension.ps1  # the Spec Kit coupling
 pwsh ./packs/dotnet/scripts/Test-InstallArtifacts.ps1  # host agents, imports, constitution
 pwsh ./packs/dotnet/scripts/Test-GherkinMutation.ps1   # feature-file reassembly
+pwsh ./packs/dotnet/scripts/Test-MutationTestSelection.ps1  # C# parsing and the test selector
 pwsh ./packs/dotnet/scripts/Test-TaskBranchScripts.ps1 # task branch and worktree safety
 pwsh ./packs/dotnet/scripts/Test-GateExitContract.ps1  # 0 / 1 / 2, both directions
 ```

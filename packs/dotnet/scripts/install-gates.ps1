@@ -36,6 +36,7 @@ Copied into <target-repo>:
   scripts/run-gherkin-mutation.ps1
   scripts/_gherkin-mutation-lib.ps1
   scripts/run-mutation.ps1
+  scripts/_mutation-test-selection.ps1  (static test selection for that gate)
   scripts/Test-RunMutation.ps1  (self-contained fixture; proves the gate's contract)
   scripts/run-web-gates.ps1
   scripts/new-mutation-receipt.ps1
@@ -82,6 +83,7 @@ $gateScripts = @(
     # The code-mutation gate sits beside the Gherkin one rather than replacing it:
     # one mutates production C# through Stryker, the other mutates scenarios.
     'run-mutation.ps1',
+    '_mutation-test-selection.ps1',
     'Test-RunMutation.ps1',
     'run-web-gates.ps1',
     'new-mutation-receipt.ps1',

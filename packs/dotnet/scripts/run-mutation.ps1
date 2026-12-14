@@ -21,10 +21,37 @@
 # the real-database tests this run does not drive. See harness.yml.example
 # for the config keys this gate reads.
 #
+# Test selection. Capturing per-test coverage is about 85% of a run, so on a diff that
+# touches one class the gate first computes a static selection (_mutation-test-selection.ps1):
+# the reverse-reference closure from the changed files of the mutated project to the test
+# classes that can reach them. Stryker applies `test-case-filter` at test discovery, so that
+# closure is one run over only the test classes that can see the changed code.
+#
+# The selection never decides a verdict on its own, and a narrowed run can only under-report
+# the score. The gate's `tested` count includes NoCoverage, so it does not shrink when tests
+# are dropped, and a mutant a selected test kills is killed in a full run too: a narrowed run
+# can only have a lower score and fewer killed mutants than the full run. A narrowed PASS is
+# therefore a real pass - every kill it counted came from a selected test. The share and span
+# rules read which test each kill is credited to (killedBy), and that varies between runs over
+# the same tests (measured on LamuFlix: one mutant credited to tests of one test project in one
+# run and of the other project in the next). So when every test that kills a mutant of the
+# change is selected, those rules judge a narrowed run as they would any single full run. A
+# narrowed FAIL can differ from the full verdict on score only through mutants the narrowed
+# run left Survived or NoCoverage, which an unselected test might kill. Those are exactly what the
+# fallback settles: with `testSelectionFallback: confirm` (the default) the gate reruns only
+# those mutants against every eligible test with coverage analysis off, and reruns the whole
+# project with every test if any of them is killed, is static, or cannot be reproduced. With
+# `full` it reruns the whole project with every test straight away.
+#
+# A selection is used only when it keeps at least one test class and covers less than 60% of
+# them. A tracked `test-case-filter`, -WholeProject, `-TestSelection off` and
+# `gates.mutation.testSelection: off` all run the whole suite.
+#
 # Usage:
 #   ./scripts/run-mutation.ps1
 #   ./scripts/run-mutation.ps1 -BaseRef origin/main
 #   ./scripts/run-mutation.ps1 -DryRun
+#   ./scripts/run-mutation.ps1 -TestSelection off
 #   ./scripts/run-mutation.ps1 -Project <name> -OutputRoot <dir outside the repo>
 #   ./scripts/run-mutation.ps1 -WholeProject -OutputRoot <dir outside the repo>
 #   ./scripts/run-mutation.ps1 -EvaluateReport <path/to/mutation-report.json>
@@ -39,14 +66,17 @@ param(
     [string[]]$Project = @(),
     [string]$OutputRoot = '',
     [string]$CoverageAnalysis = 'perTestInIsolation',
+    [string]$TestSelection = '',
     [switch]$Help
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $script:RequestedCoverageAnalysis = $CoverageAnalysis
+$script:RequestedTestSelection = $TestSelection
 
 . (Join-Path $PSScriptRoot '_gate-common.ps1')
+. (Join-Path $PSScriptRoot '_mutation-test-selection.ps1')
 
 $gateStartUtc = [DateTime]::UtcNow
 
@@ -84,6 +114,7 @@ OPTIONS:
   -WholeProject           Mutate whole projects on every run, ignoring the diff scope (never scope-empty; since never enabled): the -Project names, else gates.mutation.wholeProject, else the one production project that has an eligible test project and is not excluded
   -OutputRoot <dir>       Where Stryker output goes, one <Project> folder each (default: <system temp>/stryker/<UTC yyyyMMdd-HHmmss>-<6 hex>, or <system temp>/stryker-whole in -WholeProject mode; must be outside the repo)
   -CoverageAnalysis <mode>  Generated coverage-analysis mode: perTestInIsolation (default) or off (matched control); anything else exits 1
+  -TestSelection <mode>   Test selection for the run: static (default, only the test classes that can reach the changed code, with the verdict kept equal to the full suite's) or off (every eligible test); empty takes the harness.yml value
   -Help                   Show this help
 
 CONFIGURATION:
@@ -140,12 +171,27 @@ CONFIGURATION:
 
   Every real run writes mutation-timing.json next to the per-project folders under the
   output root: total and per-project wall time in seconds, mutant counts, score, and
-  the concurrency used, so per-run gate time can be tracked over time.
+  the concurrency used, so per-run gate time can be tracked over time. Each project also
+  records the test selection it used (mode, reason, selected and total test classes, share,
+  selector time, the runs it made and which run gave the verdict).
+
+  gates.mutation.testSelection chooses how the test classes are selected. `static` (the
+  default) runs only the test classes whose files can reach the changed code, which is what
+  makes a one-class diff cheap; the verdict stays the full suite's, because a narrowed PASS
+  can only under-report and a narrowed FAIL is confirmed against every eligible test. `off`
+  runs every eligible test. A tracked stryker-config.json that sets `test-case-filter` turns
+  it off for that repo, and that filter flows through unchanged.
+
+  gates.mutation.testSelectionFallback settles a narrowed FAIL. `confirm` (the default)
+  reruns only the surviving mutants of the narrowed run against every eligible test with
+  coverage analysis off, and falls back to a full run when any of them is killed or cannot be
+  reproduced. `full` reruns the whole project with every test straight away.
 
 EXAMPLES:
   ./scripts/run-mutation.ps1
   ./scripts/run-mutation.ps1 -BaseRef origin/main
   ./scripts/run-mutation.ps1 -DryRun
+  ./scripts/run-mutation.ps1 -TestSelection off
   ./scripts/run-mutation.ps1 -Project Contoso.Infrastructure,Contoso.Api
   ./scripts/run-mutation.ps1 -EvaluateReport <output root>/Contoso.Api/reports/mutation-report.json
 
@@ -214,6 +260,168 @@ function Get-EligibleTestProjects {
     }
     return @($eligible | Sort-Object)
 }
+
+function Get-MutationReportMutantDetails {
+    <#
+      Every mutant of a schema-2 report with the fields the confirm pass matches on: the
+      repo-relative file (mapped exactly as Evaluate-MutationReport maps a report key), the
+      status, the mutator name, the replacement text and the start and end line and column.
+      Returns an empty list for a report that does not exist or has no files.
+    #>
+    param(
+        [string]$ReportPath,
+        [string]$RepoRoot
+    )
+
+    $mutants = [System.Collections.Generic.List[object]]::new()
+    if (-not $ReportPath -or -not (Test-Path -LiteralPath $ReportPath)) { return $mutants }
+
+    $report = Get-Content -LiteralPath $ReportPath -Raw | ConvertFrom-Json
+    if ($report.PSObject.Properties.Match('files').Count -eq 0 -or -not $report.files) { return $mutants }
+
+    foreach ($fileProp in $report.files.PSObject.Properties) {
+        $fileKey = [string]$fileProp.Name
+        $fileRel = if ([System.IO.Path]::IsPathRooted($fileKey)) {
+            [System.IO.Path]::GetRelativePath($RepoRoot, $fileKey).Replace('\', '/')
+        }
+        else {
+            $fileKey.Replace('\', '/')
+        }
+
+        foreach ($m in @($fileProp.Value.mutants)) {
+            if ($null -eq $m) { continue }
+            $location = if ($m.PSObject.Properties.Match('location').Count -gt 0) { $m.location } else { $null }
+            $startLine = 0; $startColumn = 0; $endLine = 0; $endColumn = 0
+            if ($null -ne $location -and $location.PSObject.Properties.Match('start').Count -gt 0 -and $location.start) {
+                $startLine = [int]$location.start.line
+                if ($location.start.PSObject.Properties.Match('column').Count -gt 0) { $startColumn = [int]$location.start.column }
+            }
+            if ($null -ne $location -and $location.PSObject.Properties.Match('end').Count -gt 0 -and $location.end) {
+                $endLine = [int]$location.end.line
+                if ($location.end.PSObject.Properties.Match('column').Count -gt 0) { $endColumn = [int]$location.end.column }
+            }
+            if ($endLine -eq 0) { $endLine = $startLine }
+
+            $mutants.Add([pscustomobject]@{
+                    File        = $fileRel
+                    Status      = [string]$m.status
+                    MutatorName = if ($m.PSObject.Properties.Match('mutatorName').Count -gt 0) { [string]$m.mutatorName } else { '' }
+                    Replacement = if ($m.PSObject.Properties.Match('replacement').Count -gt 0) { [string]$m.replacement } else { '' }
+                    StartLine   = $startLine
+                    StartColumn = $startColumn
+                    EndLine     = $endLine
+                    EndColumn   = $endColumn
+                    Static      = ($m.PSObject.Properties.Match('static').Count -gt 0 -and $m.static -eq $true)
+                })
+        }
+    }
+
+    return $mutants
+}
+
+function Get-MutationMutateEntry {
+    <#
+      One Stryker `mutate` entry that covers exactly one mutant: `<project-relative path>{start..end}`
+      in UTF-16 offsets from the start of the mutant's first line to the end of its last
+      line, its line ending included. Line endings are kept as they are (LF and CRLF both
+      work), and a leading byte-order mark is stripped before the offsets are counted.
+      Returns $null when the file is missing or the line range is out of bounds, which the
+      caller treats as a reason to run the whole suite instead.
+    #>
+    param(
+        [string]$RepoRoot,
+        [string]$ProjectDirectory,
+        [string]$RelativeFile,
+        [int]$StartLine,
+        [int]$EndLine
+    )
+
+    $fullPath = Join-Path $RepoRoot ($RelativeFile.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { return $null }
+
+    $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($fullPath))
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+
+    $lineStarts = [System.Collections.Generic.List[int]]::new()
+    $lineStarts.Add(0)
+    $cursor = 0
+    while (($cursor = $text.IndexOf([char]"`n", $cursor)) -ge 0) {
+        $cursor++
+        $lineStarts.Add($cursor)
+    }
+
+    $lineCount = $lineStarts.Count
+    if ($StartLine -lt 1 -or $EndLine -lt $StartLine -or $EndLine -gt $lineCount) { return $null }
+
+    $spanStart = $lineStarts[$StartLine - 1]
+    $spanEnd = if ($EndLine -lt $lineCount) { $lineStarts[$EndLine] } else { $text.Length }
+
+    $relativeToProject = [System.IO.Path]::GetRelativePath($ProjectDirectory, $fullPath).Replace('\', '/')
+    return "$relativeToProject{$spanStart..$spanEnd}"
+}
+
+function Write-MutationTempConfig {
+    <#
+      Serialises a generated stryker-config to a temp file registered for cleanup, and
+      returns the path. Used for the configs the fallback writes; the first run of each
+      project uses the one the generation loop already wrote.
+    #>
+    param(
+        [string]$ProjectShortName,
+        [System.Collections.IDictionary]$Generated
+    )
+
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) "stryker-$ProjectShortName-$([System.Guid]::NewGuid().ToString('N').Substring(0, 8)).json"
+    $script:tempFilesToClean.Add($path)
+    $json = [ordered]@{ 'stryker-config' = $Generated } | ConvertTo-Json -Depth 6
+    [System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))
+    return $path
+}
+
+function Invoke-StrykerProjectRun {
+    <#
+      Writes nothing but the config copy Stryker reads, runs one Stryker invocation from the
+      project directory into the output directory, and reports its native exit, its wall
+      time and the report it produced (or $null). One call per run, so the narrowed, confirm
+      and full runs differ only in the config and the directory they are given.
+    #>
+    param(
+        [string]$Project,
+        [string]$ConfigPath,
+        [string]$OutputDirectory,
+        [string]$ProjectDirectory
+    )
+
+    New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    Copy-Item -LiteralPath $ConfigPath -Destination (Join-Path $OutputDirectory 'stryker-config.json') -Force
+
+    $projStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    Push-Location $ProjectDirectory
+    try {
+        # Out-Host, not the pipeline: inside a function, Stryker's stdout would otherwise
+        # become part of the return value, so the caller would get its log lines with the
+        # result object and nothing would reach the console.
+        & dotnet stryker -f $ConfigPath -p $Project -O $OutputDirectory | Out-Host
+        $nativeExit = $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+    }
+    $projStopwatch.Stop()
+    $seconds = [math]::Round($projStopwatch.Elapsed.TotalSeconds, 1)
+    Write-Host "Stryker native exit for ${Project}: $nativeExit ($($seconds)s wall time)"
+
+    $candidateReport = Join-Path $OutputDirectory 'reports/mutation-report.json'
+    $reportPath = if (Test-Path -LiteralPath $candidateReport) { (Resolve-Path -LiteralPath $candidateReport).Path } else { $null }
+
+    return [pscustomobject]@{
+        NativeExit = $nativeExit
+        ReportPath = $reportPath
+        Seconds    = $seconds
+    }
+}
+
+$script:ConfirmTargetCap = 25
 
 function Evaluate-MutationReport {
     param(
@@ -663,6 +871,53 @@ if ($effectiveCoverageAnalysis -ne 'perTestInIsolation' -and $effectiveCoverageA
 }
 Write-Host "Effective coverage-analysis: $effectiveCoverageAnalysis"
 
+# Test selection. Which test classes a run starts is a measurement knob, so it is resolved
+# and validated here, above the scope-empty check, exactly like the coverage mode: a bad
+# value must fail the same way on every diff instead of hiding behind SKIPPED.
+try {
+    $effectiveTestSelection = Get-HarnessValue -Key 'gates.mutation.testSelection' -RepoRoot $repoRoot
+    if ($null -eq $effectiveTestSelection) { $effectiveTestSelection = 'static' }
+    $effectiveTestSelection = ([string]$effectiveTestSelection).Trim()
+    if ($effectiveTestSelection -ne 'static' -and $effectiveTestSelection -ne 'off') {
+        throw "must be 'static' or 'off', got '$effectiveTestSelection'"
+    }
+}
+catch {
+    Write-Host "Mutation testing: FAILED - invalid mutation configuration in harness.yml gates.mutation.testSelection: $($_.Exception.Message)"
+    exit 1
+}
+
+try {
+    $effectiveTestSelectionFallback = Get-HarnessValue -Key 'gates.mutation.testSelectionFallback' -RepoRoot $repoRoot
+    if ($null -eq $effectiveTestSelectionFallback) { $effectiveTestSelectionFallback = 'confirm' }
+    $effectiveTestSelectionFallback = ([string]$effectiveTestSelectionFallback).Trim()
+    if ($effectiveTestSelectionFallback -ne 'confirm' -and $effectiveTestSelectionFallback -ne 'full') {
+        throw "must be 'confirm' or 'full', got '$effectiveTestSelectionFallback'"
+    }
+}
+catch {
+    Write-Host "Mutation testing: FAILED - invalid mutation configuration in harness.yml gates.mutation.testSelectionFallback: $($_.Exception.Message)"
+    exit 1
+}
+
+# The command line wins over the harness value: it is the narrower, more explicit statement
+# of intent for one run.
+if (-not [string]::IsNullOrWhiteSpace($script:RequestedTestSelection)) {
+    $requestedTestSelection = $script:RequestedTestSelection.Trim()
+    if ($requestedTestSelection -ne 'static' -and $requestedTestSelection -ne 'off') {
+        Write-Host "Mutation testing: FAILED - invalid -TestSelection value '$script:RequestedTestSelection'; accepted values are 'static' or 'off'."
+        exit 1
+    }
+    $effectiveTestSelection = $requestedTestSelection
+}
+
+if ($effectiveTestSelection -eq 'static') {
+    Write-Host "Effective test selection: static (fallback on a narrowed FAIL: $effectiveTestSelectionFallback)"
+}
+else {
+    Write-Host 'Effective test selection: off'
+}
+
 # Direct report evaluation mode (e.g. fail-safe verification / regression check)
 if (-not [string]::IsNullOrWhiteSpace($EvaluateReport)) {
     $evalPath = if ([System.IO.Path]::IsPathRooted($EvaluateReport)) {
@@ -1075,6 +1330,39 @@ if ($everyChangedProjectListed) {
     exit 2
 }
 
+# Test selection per eligible project, computed once here so the config loop, the run loop,
+# the dry run and the timing file all describe the same decision. The selector only reads
+# files and never throws, so a selection failure degrades to the full suite.
+$trackedTestCaseFilter = if ($baseStryker.PSObject.Properties.Match('test-case-filter').Count -gt 0) {
+    [string]$baseStryker.'test-case-filter'
+}
+else { '' }
+
+$selections = @{}
+foreach ($proj in $eligibleProjects) {
+    if ($WholeProject) {
+        $selections[$proj] = [pscustomobject]@{ Mode = 'full'; Filter = ''; Reason = 'whole-project run'; SelectedClasses = 0; TotalClasses = 0; Share = 0.0; VisitedFiles = 0; UniverseFiles = 0; ElapsedMs = 0 }
+    }
+    elseif ($effectiveTestSelection -eq 'off') {
+        $selections[$proj] = [pscustomobject]@{ Mode = 'full'; Filter = ''; Reason = 'test selection off'; SelectedClasses = 0; TotalClasses = 0; Share = 0.0; VisitedFiles = 0; UniverseFiles = 0; ElapsedMs = 0 }
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($trackedTestCaseFilter)) {
+        $selections[$proj] = [pscustomobject]@{ Mode = 'full'; Filter = ''; Reason = 'tracked stryker-config sets test-case-filter'; SelectedClasses = 0; TotalClasses = 0; Share = 0.0; VisitedFiles = 0; UniverseFiles = 0; ElapsedMs = 0 }
+    }
+    else {
+        $selections[$proj] = Get-MutationRunTestSelection -RepoRoot $repoRoot -MutatedProject $projectPaths[$proj] -TestProject @($testProjectsByProject[$proj]) -ChangedFile $changedFiles
+    }
+
+    $selection = $selections[$proj]
+    if ($selection.Mode -eq 'filtered') {
+        $sharePercent = ([double]$selection.Share * 100.0).ToString('N0', [System.Globalization.CultureInfo]::InvariantCulture)
+        Write-Host "Test selection for ${proj}: narrowed to $($selection.SelectedClasses) of $($selection.TotalClasses) test classes ($sharePercent%), closure over $($selection.VisitedFiles) of $($selection.UniverseFiles) files in $($selection.ElapsedMs) ms"
+    }
+    else {
+        Write-Host "Test selection for ${proj}: full suite - $($selection.Reason)"
+    }
+}
+
 # Output root lives outside the repo so StrykerOutput never lands in the working tree.
 $outputRootPath = if (-not [string]::IsNullOrWhiteSpace($OutputRoot)) {
     [System.IO.Path]::GetFullPath($OutputRoot)
@@ -1099,6 +1387,7 @@ Write-Host "Output root: $outputRootPath"
 
 # Write one temp config per project into the system temp directory
 $tempConfigs = [ordered]@{}
+$generatedByProject = @{}
 $tempFilesToClean = [System.Collections.Generic.List[string]]::new()
 
 try {
@@ -1134,6 +1423,13 @@ try {
             'low'   = $low
             'break' = [int]$threshold
         }
+        # A narrowed run carries the selector's filter; the confirm and full-fallback
+        # configs are clones of this one with the key removed, so every other setting is
+        # identical between the runs being compared. A tracked filter already sits in the
+        # copy above and flows through unchanged.
+        if ($selections[$proj].Mode -eq 'filtered') {
+            $generated['test-case-filter'] = $selections[$proj].Filter
+        }
 
         $strykerObj = [ordered]@{ 'stryker-config' = $generated }
 
@@ -1144,6 +1440,7 @@ try {
         Write-Host "Stryker config for ${proj}: $tempConfigPath"
         Write-Host "  SHA256: $hash"
 
+        $generatedByProject[$proj] = $generated
         $tempConfigs[$proj] = @{
             Path = $tempConfigPath
             Hash = $hash
@@ -1184,36 +1481,31 @@ try {
     # Run Stryker sequentially per eligible project, from the project directory, into <output root>/<project>
     $results = [System.Collections.Generic.List[PSCustomObject]]::new()
     $durationsSeconds = [ordered]@{}
+    $verdictSources = @{}
+    $selectionSummaries = @{}
+    $selectionRuns = @{}
 
     foreach ($proj in $eligibleProjects) {
         Write-Host "`n================================================================================"
         Write-Host "Running Stryker for $proj..."
         Write-Host "================================================================================"
 
-        $cfgPath = $tempConfigs[$proj].Path
-        $projOut = Join-Path $outputRootPath ($proj -replace '\.csproj$', '')
-        New-Item -ItemType Directory -Path $projOut -Force | Out-Null
-        Copy-Item -LiteralPath $cfgPath -Destination (Join-Path $projOut 'stryker-config.json') -Force
+        $selection = $selections[$proj]
+        $projShortName = $proj -replace '\.csproj$', ''
+        $projOut = Join-Path $outputRootPath $projShortName
+        $runs = [System.Collections.Generic.List[object]]::new()
+        $verdictFrom = 'full'
+        $summaryText = ''
+        $fallbackReason = $null
+        $verdict = $null
 
-        $projStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        Push-Location $projectDirs[$proj]
-        try {
-            & dotnet stryker -f $cfgPath -p $proj -O $projOut
-            $nativeExit = $LASTEXITCODE
-        }
-        finally {
-            Pop-Location
-        }
-        $projStopwatch.Stop()
-        $durationsSeconds[$proj] = [math]::Round($projStopwatch.Elapsed.TotalSeconds, 1)
-        Write-Host "Stryker native exit for ${proj}: $nativeExit ($($durationsSeconds[$proj])s wall time)"
+        $firstKind = if ($selection.Mode -eq 'filtered') { 'narrowed' } else { 'full' }
+        $firstRun = Invoke-StrykerProjectRun -Project $proj -ConfigPath $tempConfigs[$proj].Path -OutputDirectory $projOut -ProjectDirectory $projectDirs[$proj]
+        $runs.Add([pscustomobject]@{ kind = $firstKind; seconds = $firstRun.Seconds; nativeExit = $firstRun.NativeExit })
 
-        $candidateReport = Join-Path $projOut 'reports/mutation-report.json'
-        $reportPath = if (Test-Path -LiteralPath $candidateReport) { (Resolve-Path -LiteralPath $candidateReport).Path } else { $null }
-
-        $projEval = Evaluate-MutationReport `
-            -ReportPath $reportPath `
-            -NativeExitCode $nativeExit `
+        $firstEval = Evaluate-MutationReport `
+            -ReportPath $firstRun.ReportPath `
+            -NativeExitCode $firstRun.NativeExit `
             -ProjectName $proj `
             -ChangedFiles $changedFiles `
             -Threshold $threshold `
@@ -1222,7 +1514,164 @@ try {
             -MaxKillFileSpan $maxKillFileSpan `
             -KillFileSpanExempt $killFileSpanExempt
 
-        $results.Add($projEval)
+        if ($selection.Mode -ne 'filtered') {
+            # Today's behaviour, one run over every eligible test.
+            $verdict = $firstEval
+            $verdictFrom = 'full'
+            $summaryText = "full suite ($($selection.Reason))"
+            Write-Host "Test selection for ${proj}: full suite - $($selection.Reason); verdict from that run"
+        }
+        elseif ($firstEval.Passed) {
+            # A narrowed PASS is a real pass: every kill it counted came from a selected test,
+            # and a mutant a selected test kills is killed in a full run too, so dropping tests
+            # can only lower the score. Which killing test a kill is credited to varies between
+            # runs over the same tests, so the share and span rules judge a narrowed run as
+            # they would judge any single full run.
+            $verdict = $firstEval
+            $verdictFrom = 'narrowed'
+            $summaryText = "narrowed ($($selection.SelectedClasses) of $($selection.TotalClasses) test classes), verdict from the narrowed run"
+            Write-Host "Test selection for ${proj}: narrowed run PASSED; verdict from the narrowed run"
+        }
+        elseif (-not $firstRun.ReportPath) {
+            $fallbackReason = 'narrowed run produced no report'
+        }
+        elseif ($effectiveTestSelectionFallback -eq 'full') {
+            $fallbackReason = 'testSelectionFallback is full'
+        }
+        else {
+            # Fallback `confirm`: only a mutant the narrowed run left Survived or NoCoverage
+            # could make the full suite disagree, so those are the ones every eligible test
+            # is given with coverage analysis off. Nothing else is re-measured.
+            $targets = @(Get-MutationReportMutantDetails -ReportPath $firstRun.ReportPath -RepoRoot $repoRoot |
+                Where-Object { $_.Status -eq 'Survived' -or $_.Status -eq 'NoCoverage' })
+
+            if ($targets.Count -eq 0) {
+                # More tests cannot settle the remaining failure reasons. Native exit, compile
+                # errors and untested changed files do not depend on which tests ran; the share
+                # and span rules depend on which killing test each kill is credited to, which
+                # varies between full runs as well.
+                $verdict = $firstEval
+                $verdictFrom = 'narrowed'
+                $summaryText = 'narrowed FAIL, verdict from the narrowed run (no surviving or uncovered mutant could be settled by more tests)'
+                Write-Host "Test selection for ${proj}: narrowed FAIL with no surviving or uncovered mutant; verdict from the narrowed run"
+            }
+            elseif (@($targets | Where-Object { $_.Static }).Count -gt 0) {
+                # Coverage analysis off cannot attribute a kill to a static initialiser, so a
+                # static survivor cannot be settled this way.
+                $fallbackReason = 'a surviving mutant is static'
+            }
+            elseif ($targets.Count -gt $script:ConfirmTargetCap) {
+                $fallbackReason = "$($targets.Count) surviving mutants exceed the confirm cap of $($script:ConfirmTargetCap)"
+            }
+            else {
+                $entries = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+                $mapped = $true
+                foreach ($target in $targets) {
+                    $entry = Get-MutationMutateEntry -RepoRoot $repoRoot -ProjectDirectory $projectDirs[$proj] -RelativeFile $target.File -StartLine $target.StartLine -EndLine $target.EndLine
+                    if ($null -eq $entry) { $mapped = $false; break }
+                    [void]$entries.Add($entry)
+                }
+
+                if (-not $mapped) {
+                    $fallbackReason = 'a surviving mutant could not be mapped to a file span'
+                }
+                else {
+                    $confirmEntries = [string[]]@($entries)
+                    [array]::Sort($confirmEntries, [System.StringComparer]::Ordinal)
+
+                    # The confirm config is the narrowed one minus its filter, with coverage
+                    # off and `mutate` narrowed to the surviving mutants' spans.
+                    $confirmConfig = [ordered]@{}
+                    foreach ($key in $generatedByProject[$proj].Keys) {
+                        if ($key -eq 'test-case-filter') { continue }
+                        $confirmConfig[$key] = $generatedByProject[$proj][$key]
+                    }
+                    $confirmConfig['coverage-analysis'] = 'off'
+                    $confirmConfig['mutate'] = @($confirmEntries)
+                    $confirmConfigPath = Write-MutationTempConfig -ProjectShortName $projShortName -Generated $confirmConfig
+
+                    $confirmOut = "$projOut.confirm"
+                    $confirmRun = Invoke-StrykerProjectRun -Project $proj -ConfigPath $confirmConfigPath -OutputDirectory $confirmOut -ProjectDirectory $projectDirs[$proj]
+                    $runs.Add([pscustomobject]@{ kind = 'confirm'; seconds = $confirmRun.Seconds; nativeExit = $confirmRun.NativeExit })
+
+                    if (-not $confirmRun.ReportPath) {
+                        $fallbackReason = 'the confirm run produced no report'
+                    }
+                    else {
+                        $confirmMutants = @(Get-MutationReportMutantDetails -ReportPath $confirmRun.ReportPath -RepoRoot $repoRoot)
+                        $unsettled = 0
+                        foreach ($target in $targets) {
+                            $match = $null
+                            foreach ($candidate in $confirmMutants) {
+                                if (-not $candidate.File.Equals($target.File, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                                if ($candidate.MutatorName -ne $target.MutatorName) { continue }
+                                if ($candidate.Replacement -ne $target.Replacement) { continue }
+                                if ($candidate.StartLine -ne $target.StartLine -or $candidate.StartColumn -ne $target.StartColumn) { continue }
+                                if ($candidate.EndLine -ne $target.EndLine -or $candidate.EndColumn -ne $target.EndColumn) { continue }
+                                $match = $candidate
+                                break
+                            }
+                            if ($null -eq $match -or ($match.Status -ne 'Survived' -and $match.Status -ne 'NoCoverage')) { $unsettled++ }
+                        }
+
+                        if ($unsettled -eq 0) {
+                            $verdict = $firstEval
+                            $verdictFrom = 'confirmed'
+                            $summaryText = "narrowed, FAIL confirmed: $($targets.Count) surviving mutant(s) also survive every eligible test (coverage-analysis off)"
+                            Write-Host "Test selection for ${proj}: narrowed FAIL confirmed; all $($targets.Count) surviving mutant(s) also survive every eligible test"
+                        }
+                        else {
+                            $fallbackReason = "$unsettled of $($targets.Count) surviving mutant(s) killed or not reproduced by the full suite"
+                        }
+                    }
+                }
+            }
+        }
+
+        if ($null -ne $fallbackReason) {
+            Write-Host "Test selection for ${proj}: narrowed FAIL, full-suite rerun ($fallbackReason)"
+
+            # The narrowed output is kept for the log, never as the verdict: the verdict's
+            # report must always sit at <root>/<Project>/reports/mutation-report.json, which
+            # is where new-mutation-receipt.ps1 reads it.
+            if (Test-Path -LiteralPath $projOut) {
+                $narrowedOut = "$projOut.narrowed"
+                if (Test-Path -LiteralPath $narrowedOut) { Remove-Item -LiteralPath $narrowedOut -Recurse -Force }
+                Move-Item -LiteralPath $projOut -Destination $narrowedOut
+            }
+
+            $fullConfig = [ordered]@{}
+            foreach ($key in $generatedByProject[$proj].Keys) {
+                if ($key -eq 'test-case-filter') { continue }
+                $fullConfig[$key] = $generatedByProject[$proj][$key]
+            }
+            $fullConfigPath = Write-MutationTempConfig -ProjectShortName $projShortName -Generated $fullConfig
+
+            $fullRun = Invoke-StrykerProjectRun -Project $proj -ConfigPath $fullConfigPath -OutputDirectory $projOut -ProjectDirectory $projectDirs[$proj]
+            $runs.Add([pscustomobject]@{ kind = 'full'; seconds = $fullRun.Seconds; nativeExit = $fullRun.NativeExit })
+
+            $verdict = Evaluate-MutationReport `
+                -ReportPath $fullRun.ReportPath `
+                -NativeExitCode $fullRun.NativeExit `
+                -ProjectName $proj `
+                -ChangedFiles $changedFiles `
+                -Threshold $threshold `
+                -RepoRoot $repoRoot `
+                -MaxKillShare $maxKillShare `
+                -MaxKillFileSpan $maxKillFileSpan `
+                -KillFileSpanExempt $killFileSpanExempt
+
+            $verdictFrom = 'full'
+            $summaryText = "narrowed FAIL, full-suite rerun gave the verdict ($fallbackReason)"
+        }
+
+        $runSeconds = 0.0
+        foreach ($run in $runs) { $runSeconds += [double]$run.seconds }
+        $durationsSeconds[$proj] = [math]::Round($runSeconds, 1)
+        $verdictSources[$proj] = $verdictFrom
+        $selectionSummaries[$proj] = $summaryText
+        $selectionRuns[$proj] = $runs
+        $results.Add($verdict)
     }
 
     # Summary and evaluation
@@ -1249,6 +1698,9 @@ try {
         Write-Host ("  Tested:  {0} | Score: {1} (Threshold: {2}%, {3} timeout) -> {4}" -f $r.Tested, $scoreText, $threshold, $r.Timeout, $statusText)
         Write-Host "  Kill share: $($r.KillShareNote)"
         Write-Host "  Kill file span: $($r.KillFileSpanNote)"
+        # Which tests the verdict was measured over. Not a failure reason: a selection line
+        # explains the run, it never changes the verdict.
+        Write-Host "  Test selection: $($selectionSummaries[$r.ProjectName])"
 
         if (-not $r.Passed) {
             foreach ($fr in $r.FailureReasons) {
@@ -1276,6 +1728,7 @@ try {
 
     $gateEndUtc = [DateTime]::UtcNow
     $timingProjects = @($results | ForEach-Object {
+            $selection = $selections[$_.ProjectName]
             [ordered]@{
                 project         = $_.ProjectName
                 durationSeconds = $durationsSeconds[$_.ProjectName]
@@ -1283,6 +1736,16 @@ try {
                 tested          = $_.Tested
                 score           = $_.Score
                 passed          = $_.Passed
+                selection       = [ordered]@{
+                    mode            = $selection.Mode
+                    reason          = $selection.Reason
+                    selectedClasses = $selection.SelectedClasses
+                    totalClasses    = $selection.TotalClasses
+                    share           = $selection.Share
+                    selectMs        = $selection.ElapsedMs
+                    verdictFrom     = $verdictSources[$_.ProjectName]
+                    runs            = @($selectionRuns[$_.ProjectName])
+                }
             }
         })
     $timing = [ordered]@{
@@ -1291,6 +1754,8 @@ try {
         concurrency     = $concurrency
         threshold       = $threshold
         coverageAnalysis = $effectiveCoverageAnalysis
+        testSelection   = $effectiveTestSelection
+        testSelectionFallback = $effectiveTestSelectionFallback
         projects        = $timingProjects
     }
     $timingPath = Join-Path $outputRootPath 'mutation-timing.json'

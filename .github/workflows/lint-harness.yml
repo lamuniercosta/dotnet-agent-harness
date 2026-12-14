@@ -649,6 +649,13 @@ jobs:
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-GherkinMutation.ps1
 
+      # The selector decides which test classes a narrowed mutation run starts
+      # with, so its C# parsing and its full-suite fallbacks are the contract.
+      # Canned source in a temp repo: no solution, no restore, no Stryker.
+      - name: Mutation test selector reads C# as documented
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-MutationTestSelection.ps1
+
       # The code-mutation gate decides a repo's verdict from a diff, so its
       # classification cases (scope-empty vs NOT APPLICABLE vs FAILED) are the
       # contract, not an implementation detail. The suite synthesises its own git

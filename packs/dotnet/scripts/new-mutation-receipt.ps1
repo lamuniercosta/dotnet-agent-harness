@@ -36,6 +36,7 @@ $overlayFiles = @(
     '.config/dotnet-tools.json',
     'stryker-config.json',
     'scripts/run-mutation.ps1',
+    'scripts/_mutation-test-selection.ps1',
     'scripts/_gate-common.ps1',
     'scripts/_harness-config.ps1'
 )
