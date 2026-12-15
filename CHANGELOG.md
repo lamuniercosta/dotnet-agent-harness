@@ -10,6 +10,10 @@ means a consuming repo's gates may start failing on code that previously passed.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`install-gates.ps1` installs `Test-MutationTestSelection.ps1`**, the self-test for the static test selector. It was in the pack and in this repo's CI, but missing from the installer's list, so consumers got the selector without its self-test. **`install.ps1` renders `stryker-config.json` in a fixed key order**, and keys the repo already has keep their position: `Add-Member -Force` appended existing keys to the end and used a plain hashtable for new ones, so every reinstall showed a reordered file with the same values.
+
 ### Added
 
 - **`scripts/run-mutation.ps1`: the mutation gate, ported from LamuFlix.** A worktree-safe replacement for `dotnet stryker --since` that resolves the diff through `git merge-base`, maps changed files to their projects, writes one temporary Stryker config per project with `since` disabled, and evaluates each report itself. It exits 0/1/2 with `SKIPPED (scope-empty)` and `NOT APPLICABLE` as distinct exit-2 verdicts, refuses to report a pass when no report was produced, and writes `mutation-timing.json`. Artifact kills fail the gate: kills attributed to `*ArchitectureTests`, one test killing more than `gates.mutation.maxKillShare` percent of tested mutants (default 50, not applied below 20 tested), or one test spanning more than `gates.mutation.maxKillFileSpan` source files (default 15). See ADR 0028.
