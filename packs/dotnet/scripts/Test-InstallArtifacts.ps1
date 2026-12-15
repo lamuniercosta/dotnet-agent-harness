@@ -1189,6 +1189,76 @@ try {
     $restoredContent = [System.IO.File]::ReadAllText($rollbackSettingsPath)
     Assert-That 'scenario (f): real rollback restores live file from .bak on round-trip / merge failure' `
         ($rollbackFailed -and ($restoredContent -eq $initialContent))
+
+    # ── install-gates.ps1 ships the selector self-test ───────────────────────
+    # Test-MutationTestSelection.ps1 is the self-test for _mutation-test-selection.ps1.
+    # It lived in the pack and ran in this repo's own CI, but was never listed in
+    # install-gates.ps1's $gateScripts, so every consumer install silently omitted
+    # it while installing the selector it tests.
+    $repo = New-TargetRepo
+    $repos += $repo
+    $gateInstaller = Join-Path $harnessRoot 'packs/dotnet/scripts/install-gates.ps1'
+    $gateSource = Join-Path $harnessRoot 'packs/dotnet/scripts/Test-MutationTestSelection.ps1'
+    & pwsh -NoProfile -File $gateInstaller $repo *>&1 | Out-String | Out-Null
+    $gateSelfTest = Join-Path $repo 'scripts/Test-MutationTestSelection.ps1'
+    $selectorInstalled = Join-Path $repo 'scripts/_mutation-test-selection.ps1'
+    Assert-That 'install-gates.ps1 copies the static test selector' `
+        (Test-Path -LiteralPath $selectorInstalled) `
+        "scripts/_mutation-test-selection.ps1 missing from $repo"
+    Assert-That 'install-gates.ps1 copies Test-MutationTestSelection.ps1' `
+        (Test-Path -LiteralPath $gateSelfTest) `
+        "scripts/Test-MutationTestSelection.ps1 missing from $repo"
+    Assert-That 'the installed selector self-test matches the pack byte for byte' `
+        ((Test-Path -LiteralPath $gateSelfTest) -and
+         [System.Linq.Enumerable]::SequenceEqual(
+            [System.IO.File]::ReadAllBytes($gateSource),
+            [System.IO.File]::ReadAllBytes($gateSelfTest))) `
+        'scripts/Test-MutationTestSelection.ps1 differs from the pack copy'
+
+    # ── stryker-config.json key order is stable and consumer-owned ────────────
+    # The render used a plain hashtable, so the keys it owns were re-appended in
+    # an order that varied between processes: re-installs showed a diff with no
+    # value change. Two separate install processes must agree byte for byte.
+    $repo = New-TargetRepo
+    $repos += $repo
+    $strykerPath = Join-Path $repo 'stryker-config.json'
+    Invoke-Install -Repo $repo | Out-Null
+    $firstRender = [System.IO.File]::ReadAllBytes($strykerPath)
+    Invoke-Install -Repo $repo | Out-Null
+    $secondRender = [System.IO.File]::ReadAllBytes($strykerPath)
+    Assert-That 'a reinstall leaves stryker-config.json byte-identical' `
+        ([System.Linq.Enumerable]::SequenceEqual($firstRender, $secondRender)) `
+        ('the rendered key order changed between two installs: ' +
+         (Get-Content -LiteralPath $strykerPath -Raw))
+
+    # Keys the repo already had must keep their position; only genuinely new keys
+    # are appended. 'reporters' first and 'thresholds' before 'test-runner' is the
+    # opposite of the harness template's order on purpose.
+    $repo = New-TargetRepo
+    $repos += $repo
+    $ownedStrykerPath = Join-Path $repo 'stryker-config.json'
+    $ownedStryker = @'
+{
+  "stryker-config": {
+    "reporters": ["progress"],
+    "thresholds": { "high": 90, "low": 80, "break": 80 },
+    "test-runner": "vstest",
+    "since": { "target": "origin/main" },
+    "ignore-methods": ["ToString"]
+  }
+}
+'@
+    [System.IO.File]::WriteAllText($ownedStrykerPath, $ownedStryker + "`n", [System.Text.UTF8Encoding]::new($false))
+    Invoke-Install -Repo $repo | Out-Null
+    $ownedNode = (Get-Content -LiteralPath $ownedStrykerPath -Raw | ConvertFrom-Json).'stryker-config'
+    $ownedOrder = @($ownedNode.PSObject.Properties | ForEach-Object Name) -join ','
+    Assert-That 'a consumer''s own stryker-config.json key order survives install' `
+        ($ownedOrder -eq 'reporters,thresholds,test-runner,since,ignore-methods') `
+        "key order after install was '$ownedOrder'"
+    Assert-That 'the consumer''s own stryker-config.json values are preserved' `
+        (($ownedNode.reporters -join ',') -eq 'progress' -and
+         ($ownedNode.'ignore-methods' -join ',') -eq 'ToString' -and
+         $ownedNode.'test-runner' -eq 'vstest')
 }
 finally {
     foreach ($r in $repos) {

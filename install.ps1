@@ -1057,13 +1057,16 @@ else {
     }
     $strykerNode = $strykerBase.'stryker-config'
 
-    $render = @{
-        'thresholds' = [PSCustomObject]@{
+    # [ordered] rather than @{}: a plain hashtable enumerates in an arbitrary
+    # order, so the keys it owns were appended in a different order on every
+    # reinstall and produced a noisy diff in a file the team reviews by eye.
+    $render = [ordered]@{
+        'thresholds' = [PSCustomObject][ordered]@{
             'high'  = [Math]::Min(100, $breakAt + 10)
             'low'   = $breakAt
             'break' = $breakAt
         }
-        'since'      = [PSCustomObject]@{ 'target' = "origin/$($config['baseBranch'])" }
+        'since'      = [PSCustomObject][ordered]@{ 'target' = "origin/$($config['baseBranch'])" }
     }
 
     # The runner is a tracked decision, not an install-time guess: vstest covers
@@ -1088,8 +1091,18 @@ else {
         $render['solution'] = [System.IO.Path]::GetRelativePath($TargetRepo, $config['solution']).Replace('\', '/')
     }
 
+    # A key the file already carries is ASSIGNED, not re-added: Add-Member -Force
+    # on an existing note property appends it to the end of the object, which
+    # reorders a consumer's own file. Assignment keeps the property in place.
+    # Only genuinely new keys are added, after the existing ones, in the fixed
+    # order $render declares them.
     foreach ($key in $render.Keys) {
-        $strykerNode | Add-Member -NotePropertyName $key -NotePropertyValue $render[$key] -Force
+        if ($strykerNode.PSObject.Properties.Match($key).Count -gt 0) {
+            $strykerNode.$key = $render[$key]
+        }
+        else {
+            $strykerNode | Add-Member -NotePropertyName $key -NotePropertyValue $render[$key]
+        }
     }
 
     if ($PSCmdlet.ShouldProcess($strykerFile, 'render mutation threshold')) {
