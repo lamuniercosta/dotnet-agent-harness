@@ -12,6 +12,7 @@ means a consuming repo's gates may start failing on code that previously passed.
 
 ### Fixed
 
+- **`run-mutation.ps1` no longer reports an untouched file as "mutated outside changed files" because of one ignored mutant.** The scope check treated a file as filtered out only when every mutant was "Removed by mutate filter" or a compile error, so a file the mutate glob left out that also held a mutant another filter dropped first (`ignore-methods: ToString`, a disable comment) failed the gate with nothing in it tested. Once a file shows mutate-filter removals, every ignored mutant now counts as filtered; a tested mutant still puts it in scope, and a file with no mutate-filter removal still fails as before. Two `Test-RunMutation.ps1` cases (6b, 9b) pin both sides.
 - **`install-gates.ps1` installs `Test-MutationTestSelection.ps1`**, the self-test for the static test selector. It was in the pack and in this repo's CI, but missing from the installer's list, so consumers got the selector without its self-test. **`install.ps1` renders `stryker-config.json` in a fixed key order**, and keys the repo already has keep their position: `Add-Member -Force` appended existing keys to the end and used a plain hashtable for new ones, so every reinstall showed a reordered file with the same values.
 
 ### Added
