@@ -1159,6 +1159,19 @@ $killedInChangedFile,
     } -Arguments @('-EvaluateReport', $scopeReport, '-ScopeFile', $scopeChanged) -ExpectedExit 0 `
         -MustContain @('PASSED') -MustNotContain @('outside changed files', 'FAILED')
 
+    Assert-MutationCase -Name '6b an unchanged file the mutate filter removed, with a method-filter mutant, does not fail' -Setup {
+        Write-ScopeReport -Path $scopeReport -FilesJson @"
+$killedInChangedFile,
+    "$scopeUnchanged": {
+      "mutants": [
+        { "id": "2", "status": "Ignored", "statusReason": "Removed by mutate filter" },
+        { "id": "3", "status": "Ignored", "statusReason": "Removed by method filter" }
+      ]
+    }
+"@
+    } -Arguments @('-EvaluateReport', $scopeReport, '-ScopeFile', $scopeChanged) -ExpectedExit 0 `
+        -MustContain @('PASSED') -MustNotContain @('outside changed files', 'FAILED')
+
     Assert-MutationCase -Name '7 a survivor in a changed file still fails' -Setup {
         Write-ScopeReport -Path $scopeReport -FilesJson @"
     "$scopeChanged": {
@@ -1187,6 +1200,19 @@ $killedInChangedFile,
     "$scopeUnchanged": {
       "mutants": [
         { "id": "2", "status": "Ignored", "statusReason": "Removed by block already covered filter" }
+      ]
+    }
+"@
+    } -Arguments @('-EvaluateReport', $scopeReport, '-ScopeFile', $scopeChanged) -ExpectedExit 1 `
+        -MustContain @('outside changed files', $scopeUnchanged)
+
+    Assert-MutationCase -Name '9b an unchanged file with a tested mutant beside mutate-filter removals still fails' -Setup {
+        Write-ScopeReport -Path $scopeReport -FilesJson @"
+$killedInChangedFile,
+    "$scopeUnchanged": {
+      "mutants": [
+        { "id": "2", "status": "Ignored", "statusReason": "Removed by mutate filter" },
+        { "id": "3", "status": "Killed", "killedBy": ["t1"], "mutatorName": "Statement", "location": { "start": { "line": 3 } } }
       ]
     }
 "@

@@ -532,11 +532,13 @@ function Evaluate-MutationReport {
                     }
 
                     # "Removed by mutate filter" marks a file the mutate glob left out.
-                    # A CompileError beside those is Stryker compiling that filtered
-                    # mutant and rolling it back, so it stays out of the diff scope.
+                    # Beside those, a CompileError is Stryker compiling a filtered mutant
+                    # and rolling it back, and an Ignored mutant with another reason
+                    # (ignore-methods, a disable comment) was dropped by another filter
+                    # first. None of them was tested, so none puts the file in the diff scope.
                     $removedByMutateFilter = $reason -match 'Removed by mutate filter'
                     if ($removedByMutateFilter) { $mutateFilterRemoved++ }
-                    if ($removedByMutateFilter -or $status -eq 'CompileError') { $filterResidue++ }
+                    if ($removedByMutateFilter -or $status -eq 'Ignored' -or $status -eq 'CompileError') { $filterResidue++ }
 
                     switch ($status) {
                         'Killed' {
