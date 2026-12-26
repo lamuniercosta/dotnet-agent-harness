@@ -87,10 +87,13 @@ dotnet format --verify-no-changes --verbosity quiet     # Phase 8
 pwsh -NoProfile -File ./scripts/run-mutation.ps1            # Phase 9 (pre-PR; --since is unusable from worktrees)
 ```
 
-Phases 2–3 run `dotnet build --no-incremental` internally — the flag forces
-recompilation so analyzer diagnostics are emitted. Do not substitute a
-standalone `dotnet build` for these phases; the gate scripts are the
-authoritative invocation.
+Phases 2–3 build the solution incrementally, then force a compile of only the
+projects that own the target files and read the findings from that. They fall
+back to a full `dotnet build --no-incremental` of the solution for `-All`, or
+when a target is outside the solution, its owner cannot be determined, or a
+scoped step fails. Analyzer diagnostics appear only when a project really
+recompiles, so do not substitute a standalone `dotnet build` for these phases;
+the gate scripts are the authoritative invocation.
 
 When output would otherwise flood the conversation, use the named
 **`gate-runner`** profile if the host loads it; otherwise give its bounded brief

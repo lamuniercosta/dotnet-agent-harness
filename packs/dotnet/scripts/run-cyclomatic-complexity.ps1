@@ -144,16 +144,21 @@ if (-not $All -and $targetFiles.Count -eq 0) {
 # CA1502 decides what to EMIT from CodeMetricsConfig.txt - the analyzer never
 # sees -Threshold. Filtering parsed output is not enough: at the configured 15,
 # a -Threshold 6 run would never see anything between 7 and 15. So swap the
-# config for the duration of the build and restore it afterwards.
+# config for the duration of the build (after the incremental solution build,
+# before the owning-project rebuilds or full fallback) and restore it afterwards.
 $configPath = Join-Path $repoRoot 'CodeMetricsConfig.txt'
-$configBackup = $null
-if ($threshold -ne (Get-ConfiguredThreshold -RepoRoot $repoRoot)) {
-    $configBackup = Get-Content $configPath -Raw
-    $swapped = $configBackup -replace '(?m)^\s*CA1502\s*:\s*\d+\s*$', "CA1502: $threshold"
-    if ($swapped -eq $configBackup) {
-        $swapped = $configBackup.TrimEnd() + "`nCA1502: $threshold`n"
+$swapState = @{ Needed = ($threshold -ne (Get-ConfiguredThreshold -RepoRoot $repoRoot)); Done = $false; Backup = $null; WriteTime = $null }
+$beforeAnalysis = {
+    if (-not $swapState.Needed -or $swapState.Done) { return }
+    $backup = Get-Content $configPath -Raw
+    $swapped = $backup -replace '(?m)^\s*CA1502\s*:\s*\d+\s*$', "CA1502: $threshold"
+    if ($swapped -eq $backup) {
+        $swapped = $backup.TrimEnd() + "`nCA1502: $threshold`n"
     }
+    $swapState.WriteTime = (Get-Item -LiteralPath $configPath).LastWriteTimeUtc
+    $swapState.Backup = $backup
     Set-Content -Path $configPath -Value $swapped -NoNewline
+    $swapState.Done = $true
 }
 
 Push-Location $repoRoot
@@ -167,13 +172,9 @@ try {
     }
 
     Write-Host 'Cyclomatic complexity: building solution (this may take a minute)...'
-    dotnet restore $solutionPath | Out-Null
-
-    # --no-incremental is mandatory: analyzer diagnostics are emitted only when a
-    # project actually recompiles. Without it every run after the first skips
-    # compilation and the gate reports a pass having analysed nothing.
-    $buildOutput = dotnet build $solutionPath --no-restore --no-incremental 2>&1 | ForEach-Object { $_.ToString() }
-    $buildExit = $LASTEXITCODE
+    $build = Invoke-AnalyzerBuild -RepoRoot $repoRoot -SolutionPath $solutionPath -TargetFiles $targetFiles -All:$All -BeforeAnalysis $beforeAnalysis
+    $buildOutput = $build.Output
+    $buildExit = $build.ExitCode
 
     if ($buildExit -ne 0) {
         $nonCaErrors = $buildOutput | Where-Object {
@@ -192,7 +193,7 @@ try {
     $issues = @(
         $buildOutput |
             ForEach-Object { Parse-Ca1502Issue -Line $_ } |
-            Where-Object { $_ -ne $null } |
+            Where-Object { $_ -ne $null -and $_.Complexity -gt $threshold } |
             Sort-Object Path, Line, Member -Unique
     )
 
@@ -224,7 +225,10 @@ try {
 }
 finally {
     Pop-Location
-    if ($configBackup) {
-        Set-Content -Path $configPath -Value $configBackup -NoNewline
+    if ($null -ne $swapState.Backup) {
+        Set-Content -Path $configPath -Value $swapState.Backup -NoNewline
+        # Every project lists this file as an input. A new timestamp on unchanged
+        # content would make the next incremental build recompile the solution.
+        (Get-Item -LiteralPath $configPath).LastWriteTimeUtc = $swapState.WriteTime
     }
 }

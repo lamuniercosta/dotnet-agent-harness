@@ -531,6 +531,428 @@ function Get-BuildConfigFiles {
     )
 }
 
+function Invoke-AnalyzerBuild {
+    <#
+      Builds what the Roslyn and complexity gates read, without rebuilding the
+      whole solution when only a few files are in scope.
+
+      Full path (used for -All, a non-solution target, indeterminate owners, or
+      any scoped-path failure) runs the same restore + --no-incremental solution
+      build the gates always ran, so a failing build is always reported from
+      that same build. If only analyzer findings failed it, a second pass with
+      findings as warnings covers the projects the first one skipped. Scoped path runs an incremental solution build (which
+      keeps compile errors anywhere visible and refreshes references), then a
+      forced compile of each owning project one after another; only the
+      owning-project output is returned so a clean result comes from a project
+      that really recompiled. An owner without proof that it compiled sends the
+      run to the full path.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string]$SolutionPath,
+        [string[]]$TargetFiles = @(),
+        [switch]$All,
+        [scriptblock]$BeforeAnalysis = $null
+    )
+
+    $repoFull = [System.IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
+    $solutionFull = if ([System.IO.Path]::IsPathRooted($SolutionPath)) {
+        [System.IO.Path]::GetFullPath($SolutionPath)
+    }
+    else {
+        [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $SolutionPath))
+    }
+
+    $script:beforeAnalysisRan = $false
+    $runBeforeAnalysis = {
+        if ($null -ne $BeforeAnalysis -and -not $script:beforeAnalysisRan) {
+            & $BeforeAnalysis
+            $script:beforeAnalysisRan = $true
+        }
+    }
+
+    $fullReason = $null
+
+    # Used only for the builds whose findings are read, never for the build that
+    # decides whether the code compiles. As warnings, findings are all reported
+    # and the project still produces the output its dependents need.
+    $findingsAsWarnings = '-p:TreatWarningsAsErrors=false'
+
+    $writeModeLine = {
+        param([string]$Mode, [string[]]$Projects, [string]$Reason = '')
+        if ($Mode -eq 'scoped') {
+            $relative = @($Projects | ForEach-Object {
+                $p = if ([System.IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $repoFull $_ }
+                [System.IO.Path]::GetRelativePath($repoFull, $p).Replace('\', '/')
+            })
+            Write-Host "Analyzer build: mode=scoped; rebuilt: $($relative -join ', ')"
+        }
+        else {
+            $why = ($Reason -replace '\r?\n', ' ').Trim()
+            if ([string]::IsNullOrWhiteSpace($why)) { $why = 'unspecified' }
+            Write-Host "Analyzer build: mode=full ($why); rebuilt: all solution projects"
+        }
+    }
+
+    $testAnalyzerOnly = {
+        param([string[]]$Lines, [int]$Exit)
+        if ($Exit -eq 0) { return $false }
+        $hasAnalyzer = $false
+        foreach ($line in @($Lines)) {
+            if ($null -eq $line) { continue }
+            $remaining = [regex]::Replace($line, '(?i)\berror\s+(?:CA|IDE)\d{4}\b', '')
+            if ($remaining -ne $line) { $hasAnalyzer = $true }
+            if ($remaining -match '(?i):\s*error\s+[A-Z]+\d+' -or $remaining -match '(?i)\berror\s*:') { return $false }
+        }
+        return $hasAnalyzer
+    }
+
+    $runFullBuild = {
+        dotnet restore $solutionFull | Out-Null
+
+        # --no-incremental is mandatory: analyzer diagnostics are emitted only when a
+        # project actually recompiles. Without it every run after the first skips
+        # compilation and the gate reports a pass having analysed nothing.
+        $fullOutput = @(dotnet build $solutionFull --no-restore --no-incremental 2>&1 | ForEach-Object { $_.ToString() })
+        $fullExit = $LASTEXITCODE
+
+        # With TreatWarningsAsErrors on, a finding in one project fails it, and
+        # every project that references it is skipped - so a target further up
+        # would pass without ever being compiled. When findings are the only
+        # thing that stopped the build, compile it all once more with them as
+        # warnings. The strict exit code is kept.
+        if (& $testAnalyzerOnly $fullOutput $fullExit) {
+            $fullOutput += @(dotnet build $solutionFull --no-restore --no-incremental $findingsAsWarnings 2>&1 | ForEach-Object { $_.ToString() })
+        }
+        & $writeModeLine 'full' @() $fullReason
+        return [PSCustomObject]@{ Output = [string[]]$fullOutput; ExitCode = [int]$fullExit; Mode = 'full' }
+    }
+
+    $owners = @()
+    $canScope = $false
+
+    if ($All) {
+        $fullReason = '-All requested'
+    }
+    elseif ($TargetFiles.Count -eq 0) {
+        $fullReason = 'no target files'
+    }
+    elseif ($solutionFull -notmatch '\.slnx?$') {
+        $fullReason = 'build target is not a .sln/.slnx solution'
+    }
+    else {
+        try {
+            # Every .props/.targets/.projitems in the repo that compiles source
+            # makes ownership a repository-wide question, not a per-file one.
+            $gitProps = @(& git -C $repoFull ls-files --cached --others --exclude-standard -- '*.props' '*.targets' '*.projitems' 2>&1 | ForEach-Object { $_.ToString() })
+            $gitPropsExit = $LASTEXITCODE
+            if ($gitPropsExit -ne 0) {
+                throw "git ls-files for repo import files failed (exit $gitPropsExit): $($gitProps -join ' ')"
+            }
+            $repoImportFiles = @(
+                $gitProps |
+                    ForEach-Object { $_.Trim() } |
+                    Where-Object { $_ } |
+                    ForEach-Object { Join-Path $repoFull $_ } |
+                    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+                    Where-Object {
+                        $rel = [System.IO.Path]::GetRelativePath($repoFull, $_).Replace('\', '/')
+                        if ($rel -match '(^|/)(bin|obj|node_modules)(/|$)') { return $false }
+                        -not (Test-HarnessExcludedPath -Path $_ -RepoRoot $repoFull)
+                    }
+            )
+            $compileElementPattern = '<Compile\b[^>]*?\bInclude\s*=\s*["'']([^"'']+)["'']'
+            foreach ($importFile in $repoImportFiles) {
+                $text = Get-Content -LiteralPath $importFile -Raw -ErrorAction SilentlyContinue
+                if ($text -and [regex]::IsMatch($text, $compileElementPattern, 'IgnoreCase')) {
+                    $rel = [System.IO.Path]::GetRelativePath($repoFull, $importFile).Replace('\', '/')
+                    throw "repo import file contains <Compile Include=...>: $rel"
+                }
+            }
+
+            $listed = @(& dotnet sln $solutionFull list 2>&1 | ForEach-Object { $_.ToString() })
+            if ($LASTEXITCODE -ne 0) { throw 'dotnet sln list failed' }
+
+            $solutionDir = Split-Path $solutionFull -Parent
+            $solutionProjects = @()
+            foreach ($line in $listed) {
+                $trimmed = $line.Trim()
+                if ($trimmed -notmatch '\.csproj$') { continue }
+                $normalized = $trimmed.Replace('\', [System.IO.Path]::DirectorySeparatorChar).Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+                $full = if ([System.IO.Path]::IsPathRooted($normalized)) { $normalized } else { Join-Path $solutionDir $normalized }
+                if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "solution project missing: $trimmed" }
+                $solutionProjects += [System.IO.Path]::GetFullPath($full)
+            }
+            $solutionProjects = @($solutionProjects | Select-Object -Unique)
+            if ($solutionProjects.Count -eq 0) { throw 'no solution projects' }
+
+            $projectSet = @{}
+            foreach ($sp in $solutionProjects) { $projectSet[$sp.ToLowerInvariant()] = $sp }
+
+            $resolveTarget = {
+                param([string]$Target)
+                $normalized = $Target.Replace('\', '/')
+                $candidate = if ([System.IO.Path]::IsPathRooted($Target)) {
+                    [System.IO.Path]::GetFullPath($Target)
+                }
+                else {
+                    [System.IO.Path]::GetFullPath((Join-Path $repoFull $Target))
+                }
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+
+                $listedCs = @(& git -C $repoFull ls-files --cached --others --exclude-standard -- '*.cs' 2>&1 | ForEach-Object { $_.ToString() })
+                $listedCsExit = $LASTEXITCODE
+                if ($listedCsExit -ne 0) {
+                    throw "git ls-files for .cs fallback failed (exit $listedCsExit): $($listedCs -join ' ')"
+                }
+                $foundFiles = @(
+                    $listedCs |
+                        ForEach-Object { $_.Trim() } |
+                        Where-Object { $_ } |
+                        ForEach-Object {
+                            $rel = $_.Replace('\', '/')
+                            $full = Join-Path $repoFull $rel
+                            if (Test-Path -LiteralPath $full -PathType Leaf) {
+                                [PSCustomObject]@{ Rel = $rel; Full = $full }
+                            }
+                        } |
+                        Where-Object { $_.Rel -notmatch '(^|/)(bin|obj|node_modules)(/|$)' } |
+                        Where-Object { -not (Test-HarnessExcludedPath -Path $_.Full -RepoRoot $repoFull) } |
+                        Where-Object { $_.Rel -eq $normalized -or $_.Rel.EndsWith($normalized) } |
+                        ForEach-Object { $_.Full }
+                )
+                if ($foundFiles.Count -eq 1) { return [System.IO.Path]::GetFullPath($foundFiles[0]) }
+                return $null
+            }
+
+            # Cache each project's resolvable Compile Include values that point
+            # up a directory, and reject values text cannot resolve.
+            $compileIncludes = @{}
+            $importTagPattern = '<Import\b[^>]*>'
+            foreach ($sp in $solutionProjects) {
+                $text = Get-Content -LiteralPath $sp -Raw -ErrorAction SilentlyContinue
+                $relProject = [System.IO.Path]::GetRelativePath($repoFull, $sp).Replace('\', '/')
+
+                if ($text) {
+                    foreach ($tagMatch in [regex]::Matches($text, $importTagPattern, 'IgnoreCase')) {
+                        $tag = $tagMatch.Value
+                        if ($tag -match '\bSdk\s*=') { continue }
+                        $projectMatch = [regex]::Match($tag, '\bProject\s*=\s*["'']([^"'']+)["'']', 'IgnoreCase')
+                        if (-not $projectMatch.Success) { continue }
+                        $projectValue = $projectMatch.Groups[1].Value.Trim()
+                        if ($projectValue -match '[$@%]\(') {
+                            throw "csproj <Import Project=> cannot be resolved by text ($relProject): $projectValue"
+                        }
+                        $normalizedImport = $projectValue.Replace('\', [System.IO.Path]::DirectorySeparatorChar).Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+                        $importFull = if ([System.IO.Path]::IsPathRooted($normalizedImport)) {
+                            [System.IO.Path]::GetFullPath($normalizedImport)
+                        }
+                        else {
+                            [System.IO.Path]::GetFullPath((Join-Path (Split-Path $sp -Parent) $normalizedImport))
+                        }
+                        $relImport = [System.IO.Path]::GetRelativePath($repoFull, $importFull)
+                        $underRoot = -not [System.IO.Path]::IsPathRooted($relImport) -and
+                            $relImport -ne '..' -and
+                            -not $relImport.StartsWith('..' + [System.IO.Path]::DirectorySeparatorChar)
+                        if (-not $underRoot) {
+                            throw "csproj <Import Project=> points outside the repo root ($relProject): $projectValue"
+                        }
+                        if (-not (Test-Path -LiteralPath $importFull -PathType Leaf)) {
+                            throw "csproj <Import Project=> file not found ($relProject): $projectValue"
+                        }
+                    }
+                }
+
+                $includes = @()
+                if ($text) {
+                    foreach ($m in [regex]::Matches($text, $compileElementPattern, 'IgnoreCase')) {
+                        $value = $m.Groups[1].Value
+                        if ($value -match '[$@%]\(') {
+                            throw "csproj <Compile Include=> cannot be resolved by text ($relProject): $value"
+                        }
+                        foreach ($rawPart in $value -split ';') {
+                            $part = $rawPart.Trim()
+                            if (-not $part) { continue }
+                            $partNorm = $part.Replace('\\', '/').Replace('\', '/')
+                            if ([System.IO.Path]::IsPathRooted($part) -or [System.IO.Path]::IsPathRooted($partNorm)) {
+                                throw "csproj <Compile Include=> has a rooted path ($relProject): $part"
+                            }
+                            if ($partNorm -match '\.\.') { $includes += $partNorm }
+                        }
+                    }
+                }
+                $compileIncludes[$sp.ToLowerInvariant()] = $includes
+            }
+
+            foreach ($target in $TargetFiles) {
+                $targetFull = & $resolveTarget $target
+                if ($null -eq $targetFull) { throw "target does not resolve to an existing file: $target" }
+
+                $targetDir = Split-Path $targetFull -Parent
+                $relTargetDir = [System.IO.Path]::GetRelativePath($repoFull, $targetDir)
+                $targetUnderRoot = -not [System.IO.Path]::IsPathRooted($relTargetDir) -and
+                    $relTargetDir -ne '..' -and
+                    -not $relTargetDir.StartsWith('..' + [System.IO.Path]::DirectorySeparatorChar)
+                if (-not $targetUnderRoot) { throw "target is outside the repo root: $target" }
+
+                $nearestProjects = @()
+                $dir = $targetDir
+                while ($true) {
+                    $found = @(Get-ChildItem -LiteralPath $dir -Filter '*.csproj' -File -ErrorAction SilentlyContinue)
+                    if ($found.Count -gt 0) {
+                        $nearestProjects = @($found | ForEach-Object { [System.IO.Path]::GetFullPath($_.FullName) })
+                        break
+                    }
+                    if ([string]::Equals($dir, $repoFull, [System.StringComparison]::OrdinalIgnoreCase)) { break }
+                    $parent = Split-Path $dir -Parent
+                    if (-not $parent -or $parent -eq $dir) { break }
+                    $dir = $parent
+                }
+
+                if ($nearestProjects.Count -eq 0) { throw "target has no nearest csproj: $target" }
+                foreach ($np in $nearestProjects) {
+                    if (-not $projectSet.ContainsKey($np.ToLowerInvariant())) { throw "nearest csproj is not in the solution: $np" }
+                    $owners += $projectSet[$np.ToLowerInvariant()]
+                }
+
+                # SDK globs pull a nested project folder into every solution
+                # project in its folder and every parent folder up to the root.
+                $dir = $targetDir
+                while ($true) {
+                    $found = @(Get-ChildItem -LiteralPath $dir -Filter '*.csproj' -File -ErrorAction SilentlyContinue)
+                    foreach ($f in $found) {
+                        $fp = [System.IO.Path]::GetFullPath($f.FullName)
+                        if ($projectSet.ContainsKey($fp.ToLowerInvariant())) {
+                            $owners += $projectSet[$fp.ToLowerInvariant()]
+                        }
+                    }
+                    if ([string]::Equals($dir, $repoFull, [System.StringComparison]::OrdinalIgnoreCase)) { break }
+                    $parent = Split-Path $dir -Parent
+                    if (-not $parent -or $parent -eq $dir) { break }
+                    $dir = $parent
+                }
+
+                $leaf = [System.IO.Path]::GetFileName($targetFull)
+                foreach ($sp in $solutionProjects) {
+                    foreach ($include in $compileIncludes[$sp.ToLowerInvariant()]) {
+                        $isWildcard = $include -match '[*?]'
+                        $namesLeaf = $include -match ('(^|/)' + [regex]::Escape($leaf) + '$')
+                        if ($isWildcard -or $namesLeaf) { $owners += $sp }
+                    }
+                }
+            }
+
+            $owners = @($owners | Select-Object -Unique)
+            if ($owners.Count -eq 0) { throw 'no owning projects in the solution' }
+            $canScope = $true
+        }
+        catch {
+            $fullReason = $_.Exception.Message
+            if ([string]::IsNullOrWhiteSpace($fullReason)) { $fullReason = 'ownership could not be determined' }
+            $canScope = $false
+        }
+    }
+
+    if ($canScope) {
+        dotnet restore $solutionFull | Out-Null
+        $restoreExit = $LASTEXITCODE
+        if ($restoreExit -ne 0) {
+            $fullReason = "dotnet restore failed (exit $restoreExit)"
+            $canScope = $false
+        }
+    }
+
+    $incrementalOutput = @()
+    $incrementalExit = 0
+    $keepIncremental = $false
+    if ($canScope) {
+        # (a) Incremental solution build: surfaces compile errors anywhere and
+        # brings project references up to date, but its output is NOT reported
+        # as a clean analysis because nothing may have recompiled.
+        $incrementalOutput = @(dotnet build $solutionFull --no-restore 2>&1 | ForEach-Object { $_.ToString() })
+        $incrementalExit = $LASTEXITCODE
+        if ($incrementalExit -ne 0) {
+            if (& $testAnalyzerOnly $incrementalOutput $incrementalExit) {
+                $keepIncremental = $true
+            }
+            else {
+                $fullReason = "incremental solution build failed (exit $incrementalExit)"
+                $canScope = $false
+            }
+        }
+    }
+
+    if ($canScope) {
+        & $runBeforeAnalysis
+
+        $collected = @()
+        if ($keepIncremental) { $collected += $incrementalOutput }
+        $scopedExit = if ($keepIncremental) { [int]$incrementalExit } else { 0 }
+        $ownerFallback = $false
+
+        # Not --no-incremental: that cleans the project first, and the new
+        # reference assembly makes the next incremental build recompile every
+        # dependent. Deleting only the compiled file right before CoreCompile
+        # forces the same compile, and the marker written after it proves the
+        # compiler ran.
+        $forceDir = Join-Path ([System.IO.Path]::GetTempPath()) ('analyzer-gate-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $forceDir -Force | Out-Null
+        $forceTargets = Join-Path $forceDir 'force-compile.targets'
+        $compileMarker = Join-Path $forceDir 'compiled.txt'
+        [System.IO.File]::WriteAllText($forceTargets, @'
+<Project>
+  <Target Name="HarnessForceCompile" BeforeTargets="CoreCompile">
+    <Delete Files="@(IntermediateAssembly)" />
+  </Target>
+  <Target Name="HarnessConfirmCompile" AfterTargets="CoreCompile" Condition="Exists('@(IntermediateAssembly->'%(FullPath)')')">
+    <WriteLinesToFile File="$(HarnessCompileMarker)" Lines="$(MSBuildProjectFullPath)" />
+  </Target>
+</Project>
+'@)
+
+        try {
+            foreach ($owner in $owners) {
+                Remove-Item -LiteralPath $compileMarker -Force -ErrorAction SilentlyContinue
+                $projectOutput = @(dotnet build $owner --no-restore --no-dependencies $findingsAsWarnings "-p:CustomAfterMicrosoftCommonTargets=$forceTargets" "-p:HarnessCompileMarker=$compileMarker" 2>&1 | ForEach-Object { $_.ToString() })
+                $projectExit = $LASTEXITCODE
+                $collected += $projectOutput
+                $relOwner = [System.IO.Path]::GetRelativePath($repoFull, $owner).Replace('\', '/')
+                if ($projectExit -ne 0) {
+                    # Rules set to error in .editorconfig still fail the build.
+                    if (& $testAnalyzerOnly $projectOutput $projectExit) {
+                        if ($scopedExit -eq 0) { $scopedExit = [int]$projectExit }
+                        continue
+                    }
+                    $fullReason = "owner rebuild failed (exit $projectExit): $relOwner"
+                }
+                elseif (-not (Test-Path -LiteralPath $compileMarker)) {
+                    $fullReason = "owner rebuild did not recompile: $relOwner"
+                }
+                else { continue }
+
+                $ownerFallback = $true
+                break
+            }
+        }
+        finally {
+            Remove-Item -LiteralPath $forceDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        if (-not $ownerFallback) {
+            & $writeModeLine 'scoped' $owners
+            return [PSCustomObject]@{
+                Output   = [string[]]$collected
+                ExitCode = [int]$scopedExit
+                Mode     = 'scoped'
+            }
+        }
+    }
+
+    # Full path: the restore + --no-incremental solution build.
+    & $runBeforeAnalysis
+    return & $runFullBuild
+}
+
 function Assert-GateWired {
     <#
       Refuses to let a gate report PASS when the analysis it claims to perform

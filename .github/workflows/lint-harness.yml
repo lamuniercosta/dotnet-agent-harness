@@ -531,10 +531,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Only Test-GateExitContract needs it: proving a real violation still
-      # exits 1 requires an actual build. The SKIPPED half returns before any
-      # build, and the InspectCode wiring check reads the tool manifest rather
-      # than the restored tool, so no `dotnet tool restore` is needed here.
+      # Test-GateExitContract and Test-ScopedAnalyzerBuild need it: proving a
+      # real violation still exits 1, and exercising scoped vs full builds,
+      # requires an actual build. The SKIPPED half returns before any build,
+      # and the InspectCode wiring check reads the tool manifest rather than
+      # the restored tool, so no `dotnet tool restore` is needed here.
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: '8.0.x'
@@ -619,6 +620,15 @@ jobs:
       - name: Solution resolver applies one policy everywhere
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-SolutionResolver.ps1
+
+      # The Roslyn and complexity gates rebuild only the projects that own the
+      # target files, falling back to a full solution build when ownership is
+      # unknown or a scoped step fails. Runs the real gates in temp solutions and
+      # compares them with the full-build gates from a pinned commit, which is
+      # why this job needs the full history.
+      - name: Scoped analyzer build matches full-build diagnostics
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-ScopedAnalyzerBuild.ps1
 
       # Both directions again. Overwriting extensions.yml unconditionally
       # disables any registered Spec Kit extension silently, and refusing to

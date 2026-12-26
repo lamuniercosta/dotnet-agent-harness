@@ -101,13 +101,9 @@ try {
     }
 
     Write-Host 'Roslyn analyzers: building solution (this may take a minute)...'
-    dotnet restore $solutionPath | Out-Null
-
-    # --no-incremental is mandatory: analyzer diagnostics are emitted only when a
-    # project actually recompiles. Without it every run after the first skips
-    # compilation and the gate reports a pass having analysed nothing.
-    $buildOutput = dotnet build $solutionPath --no-restore --no-incremental 2>&1 | ForEach-Object { $_.ToString() }
-    $buildExit = $LASTEXITCODE
+    $build = Invoke-AnalyzerBuild -RepoRoot $repoRoot -SolutionPath $solutionPath -TargetFiles $targetFiles -All:$All
+    $buildOutput = $build.Output
+    $buildExit = $build.ExitCode
 
     if ($buildExit -ne 0) {
         $compilerErrors = $buildOutput | Where-Object {
