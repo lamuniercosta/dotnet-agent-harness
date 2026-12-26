@@ -668,6 +668,13 @@ jobs:
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-TaskBranchScripts.ps1
 
+      # The property gate shares one build across multiple test projects and runs
+      # each project's tests with --no-build in parallel. The stale-dll check and
+      # the per-project fallback need real xUnit projects and a real build.
+      - name: Property gate builds once and keeps per-project results
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-PropertyGate.ps1
+
       # Both directions. A gate that always skips is indistinguishable from one
       # that correctly skips, so every SKIPPED assertion is paired with a case
       # that must still fail.

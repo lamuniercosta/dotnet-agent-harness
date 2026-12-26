@@ -1215,6 +1215,23 @@ try {
             [System.IO.File]::ReadAllBytes($gateSelfTest))) `
         'scripts/Test-MutationTestSelection.ps1 differs from the pack copy'
 
+    # Test-PropertyGate.ps1 is the self-test for the shared-build property gate.
+    # Like the selector self-test, it must ship with the gate it covers.
+    $repo = New-TargetRepo
+    $repos += $repo
+    & pwsh -NoProfile -File $gateInstaller $repo *>&1 | Out-String | Out-Null
+    $propertyGateSource = Join-Path $harnessRoot 'packs/dotnet/scripts/Test-PropertyGate.ps1'
+    $propertyGateTest = Join-Path $repo 'scripts/Test-PropertyGate.ps1'
+    Assert-That 'install-gates.ps1 copies Test-PropertyGate.ps1' `
+        (Test-Path -LiteralPath $propertyGateTest) `
+        "scripts/Test-PropertyGate.ps1 missing from $repo"
+    Assert-That 'the installed property gate self-test matches the pack byte for byte' `
+        ((Test-Path -LiteralPath $propertyGateTest) -and
+         [System.Linq.Enumerable]::SequenceEqual(
+            [System.IO.File]::ReadAllBytes($propertyGateSource),
+            [System.IO.File]::ReadAllBytes($propertyGateTest))) `
+        'scripts/Test-PropertyGate.ps1 differs from the pack copy'
+
     # ── stryker-config.json key order is stable and consumer-owned ────────────
     # The render used a plain hashtable, so the keys it owns were re-appended in
     # an order that varied between processes: re-installs showed a diff with no

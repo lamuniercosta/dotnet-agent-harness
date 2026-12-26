@@ -39,6 +39,7 @@ Copied into <target-repo>:
   scripts/_mutation-test-selection.ps1  (static test selection for that gate)
   scripts/Test-RunMutation.ps1  (self-contained fixture; proves the gate's contract)
   scripts/Test-MutationTestSelection.ps1  (self-test for the static test selector)
+  scripts/Test-PropertyGate.ps1  (self-test for the shared-build property gate)
   scripts/run-web-gates.ps1
   scripts/new-mutation-receipt.ps1
   Directory.Build.props        (skipped if present)
@@ -87,6 +88,7 @@ $gateScripts = @(
     '_mutation-test-selection.ps1',
     'Test-RunMutation.ps1',
     'Test-MutationTestSelection.ps1',
+    'Test-PropertyGate.ps1',
     'run-web-gates.ps1',
     'new-mutation-receipt.ps1',
     'run-vulnerable-packages.ps1',
