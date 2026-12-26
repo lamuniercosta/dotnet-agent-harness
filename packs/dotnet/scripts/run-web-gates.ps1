@@ -7,6 +7,7 @@
 param(
     [string]$BaseRef = '',
     [switch]$All,
+    [switch]$Serial,
     [switch]$Help
 )
 
@@ -24,6 +25,7 @@ in harness.yml or no web/ files changed.
 OPTIONS:
   -BaseRef <ref>    Base branch/commit for diff check (default: resolved from git)
   -All              Run gates regardless of diff (useful for checking whole frontend)
+  -Serial           Run steps one at a time and stop at the first failure
   -Help             Show this help
 
 EXAMPLES:
@@ -86,6 +88,19 @@ if (-not $All) {
     }
 }
 
+function Resolve-NativeCommand {
+    param([Parameter(Mandatory)][string]$Name)
+
+    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    return $Name
+}
+
+# Processes this script started. The finally block kills only these.
+$script:StartedProcesses = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+$script:PreviousEncoding = $null
+
 # Run gates inside the web directory
 Push-Location $webDir
 try {
@@ -99,42 +114,157 @@ try {
         }
     }
 
-    # Run lint
-    Write-Host 'Web gates: running lint'
-    npm run lint
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Web gates: FAIL - lint exited $LASTEXITCODE."
-        exit 1
+    if ($Serial) {
+        # Run lint
+        Write-Host 'Web gates: running lint'
+        npm run lint
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Web gates: FAIL - lint exited $LASTEXITCODE."
+            exit 1
+        }
+
+        # Run TypeScript type check
+        Write-Host 'Web gates: running tsc --noEmit'
+        npx tsc --noEmit
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Web gates: FAIL - tsc --noEmit exited $LASTEXITCODE."
+            exit 1
+        }
+
+        # Run tests
+        Write-Host 'Web gates: running test:run'
+        npm run test:run
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Web gates: FAIL - test:run exited $LASTEXITCODE."
+            exit 1
+        }
+
+        # Run build
+        Write-Host 'Web gates: running build'
+        npm run build
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Web gates: FAIL - build exited $LASTEXITCODE."
+            exit 1
+        }
+
+        # All passed
+        Write-Host 'Web gates: PASS (lint, tsc, vitest, build).'
+        exit 0
     }
 
-    # Run TypeScript type check
-    Write-Host 'Web gates: running tsc --noEmit'
-    npx tsc --noEmit
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Web gates: FAIL - tsc --noEmit exited $LASTEXITCODE."
-        exit 1
+    # Parallel path. Start all four steps at once and capture each one.
+    # Nothing is printed until every step has ended.
+    $npmCmd = Resolve-NativeCommand 'npm'
+    $npxCmd = Resolve-NativeCommand 'npx'
+    $stepDefs = @(
+        @{ Name = 'lint';         File = $npmCmd; Args = @('run', 'lint') }
+        @{ Name = 'tsc --noEmit'; File = $npxCmd; Args = @('tsc', '--noEmit') }
+        @{ Name = 'test:run';     File = $npmCmd; Args = @('run', 'test:run') }
+        @{ Name = 'build';        File = $npmCmd; Args = @('run', 'build') }
+    )
+
+    $runs = @()
+    foreach ($def in $stepDefs) {
+        $run = [PSCustomObject]@{
+            Name       = $def.Name
+            Process    = $null
+            OutTask    = $null
+            ErrTask    = $null
+            Output     = ''
+            ExitCode   = $null
+            StartError = $null
+        }
+        $runs += $run
+
+        try {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $def.File
+            foreach ($arg in $def.Args) { $psi.ArgumentList.Add($arg) }
+            $psi.WorkingDirectory = $webDir
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+
+            $proc = [System.Diagnostics.Process]::new()
+            $proc.StartInfo = $psi
+            [void]$proc.Start()
+            $script:StartedProcesses.Add($proc)
+            $run.Process = $proc
+            # Drain both streams at once, so a chatty step cannot block on a full pipe.
+            $run.OutTask = $proc.StandardOutput.ReadToEndAsync()
+            $run.ErrTask = $proc.StandardError.ReadToEndAsync()
+        }
+        catch {
+            $run.StartError = $_.Exception.Message
+        }
     }
 
-    # Run tests
-    Write-Host 'Web gates: running test:run'
-    npm run test:run
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Web gates: FAIL - test:run exited $LASTEXITCODE."
-        exit 1
+    foreach ($run in $runs) {
+        if (-not $run.Process) { continue }
+        # Short waits, so a stop request (Ctrl+C) reaches the finally block.
+        try { while (-not $run.Process.WaitForExit(200)) { } }
+        catch { $run.StartError = $_.Exception.Message }
     }
 
-    # Run build
-    Write-Host 'Web gates: running build'
-    npm run build
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Web gates: FAIL - build exited $LASTEXITCODE."
-        exit 1
+    foreach ($run in $runs) {
+        $outText = ''
+        $errText = ''
+        if ($run.OutTask) {
+            try { $outText = $run.OutTask.GetAwaiter().GetResult() }
+            catch { if (-not $run.StartError) { $run.StartError = $_.Exception.Message } }
+        }
+        if ($run.ErrTask) {
+            try { $errText = $run.ErrTask.GetAwaiter().GetResult() }
+            catch { if (-not $run.StartError) { $run.StartError = $_.Exception.Message } }
+        }
+        if ($outText -and $errText -and -not $outText.EndsWith("`n")) { $outText += "`n" }
+        $run.Output = $outText + $errText
+
+        if ($run.Process) {
+            try { $run.ExitCode = $run.Process.ExitCode }
+            catch { $run.ExitCode = $null }
+        }
     }
 
-    # All passed
+    # The steps print UTF-8 (check marks, box drawing); restored in the finally block.
+    try {
+        $script:PreviousEncoding = [Console]::OutputEncoding
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    }
+    catch { $script:PreviousEncoding = $null }
+
+    $failedLines = @()
+    foreach ($run in $runs) {
+        Write-Host "Web gates: running $($run.Name)"
+        $text = $run.Output
+        if (-not $text -and $run.StartError) { $text = "$($run.StartError)`n" }
+        # Write-Output, as a native command would: callers pipe or redirect this gate.
+        if ($text) { Write-Output ($text.TrimEnd("`r", "`n") -split "`r?`n") }
+        if ($run.StartError -or $run.ExitCode -ne 0) {
+            $code = 1
+            if ($null -ne $run.ExitCode) { $code = $run.ExitCode }
+            $failedLines += "Web gates: FAIL - $($run.Name) exited $code."
+        }
+    }
+
+    foreach ($line in $failedLines) { Write-Host $line }
+    if ($failedLines.Count -gt 0) { exit 1 }
+
     Write-Host 'Web gates: PASS (lint, tsc, vitest, build).'
     exit 0
 }
 finally {
+    foreach ($proc in $script:StartedProcesses) {
+        try {
+            if (-not $proc.HasExited) { $proc.Kill($true) }
+        }
+        catch { }
+    }
+    if ($script:PreviousEncoding) {
+        try { [Console]::OutputEncoding = $script:PreviousEncoding } catch { }
+    }
     Pop-Location
 }

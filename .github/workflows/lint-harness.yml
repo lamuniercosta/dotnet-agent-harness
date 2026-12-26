@@ -664,6 +664,13 @@ jobs:
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-RunMutation.ps1
 
+      # The web gate runs its four steps at once, so the contract to pin is
+      # overlap without interleaved output, and every failure named at once.
+      # Fake node steps in a temp repo: no install, no real frontend tooling.
+      - name: Web gate runs its steps in parallel without interleaving
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-WebGates.ps1
+
       - name: Task branch helpers never push through a protected upstream
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-TaskBranchScripts.ps1
