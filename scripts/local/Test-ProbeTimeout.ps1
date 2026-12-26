@@ -213,10 +213,27 @@ $args = @(
     '-Test', 'Timeout'
 )
 
-$p = Start-Process -FilePath 'pwsh' -ArgumentList $args `
-    -NoNewWindow -Wait -PassThru `
-    -RedirectStandardOutput $stdoutPath `
-    -RedirectStandardError $stderrPath
+# On Windows, `Start-Process -Wait` waits for every descendant, not only for the
+# probe. When the shim root exits before the tree-kill reaches it, its sleeping
+# children survive, and -Wait would hold the test for all of $HungChildSeconds
+# before the cleanup below can kill them. Wait for the probe process alone.
+$startProbe = @{
+    FilePath               = 'pwsh'
+    ArgumentList           = $args
+    NoNewWindow            = $true
+    PassThru               = $true
+    RedirectStandardOutput = $stdoutPath
+    RedirectStandardError  = $stderrPath
+}
+if ($IsWindows) {
+    $p = Start-Process @startProbe
+    # Reading Handle now keeps ExitCode readable after the process has ended.
+    $null = $p.Handle
+    $p.WaitForExit()
+}
+else {
+    $p = Start-Process @startProbe -Wait
+}
 
 $exitCode = $p.ExitCode
 $stdout = if (Test-Path -LiteralPath $stdoutPath) { Get-Content -LiteralPath $stdoutPath -Raw -ErrorAction SilentlyContinue } else { '' }
