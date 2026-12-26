@@ -41,6 +41,7 @@ Copied into <target-repo>:
   scripts/Test-MutationTestSelection.ps1  (self-test for the static test selector)
   scripts/Test-PropertyGate.ps1  (self-test for the shared-build property gate)
   scripts/run-web-gates.ps1
+  scripts/Test-WebGates.ps1  (self-test for the web gate)
   scripts/new-mutation-receipt.ps1
   Directory.Build.props        (skipped if present)
   CodeMetricsConfig.txt        (skipped if present)
@@ -90,6 +91,7 @@ $gateScripts = @(
     'Test-MutationTestSelection.ps1',
     'Test-PropertyGate.ps1',
     'run-web-gates.ps1',
+    'Test-WebGates.ps1',
     'new-mutation-receipt.ps1',
     'run-vulnerable-packages.ps1',
     '_harness-config.ps1'
