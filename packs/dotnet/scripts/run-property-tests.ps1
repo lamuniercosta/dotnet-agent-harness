@@ -3,6 +3,11 @@
 # Exits 1 when any property test fails or the run could not be interpreted;
 # 0 when all pass; 2 (SKIPPED) when none are tagged, or all matched ones skipped.
 #
+# When there are two or more targets the BUILD is shared: the target projects
+# are built once through a temporary MSBuild project, then each runs its own
+# `dotnet test --no-build` and is classified separately. One target, or a shared
+# build that fails, keeps the serial per-project `dotnet test` path.
+#
 # Usage:
 #   ./scripts/run-property-tests.ps1
 #   ./scripts/run-property-tests.ps1 -Project tests/My.UnitTests/My.UnitTests.csproj
@@ -21,13 +26,20 @@ if ($Help) {
     Write-Output @"
 Usage: run-property-tests.ps1 [OPTIONS]
 
-Runs dotnet test with filter Category=Property, ONE TEST PROJECT AT A TIME.
-Every discovered test project is covered without naming them.
+Runs dotnet test with filter Category=Property, ONE RUN AND ONE RESULT PER
+TEST PROJECT. Every discovered test project is covered without naming them.
+
+When there are two or more targets the build is shared and the test runs
+overlap: the target projects are built exactly once through a temporary
+MSBuild project, then each runs `dotnet test --no-build` in parallel (at most
+four at once). One target, or a shared build that fails, uses the serial path
+that builds and runs each project through `dotnet test` as before.
 
 Per project on purpose: a whole-solution run interleaves each assembly's
 output, and the signals that classify a run are per assembly while the exit
 code is not - which made "this assembly had no matching tests" and "that
-assembly died before reporting" indistinguishable.
+assembly died before reporting" indistinguishable. Only the build is shared;
+the runs and results stay per project.
 
 OPTIONS:
   -Project <path>   A single test .csproj (default: every discovered one).
@@ -51,7 +63,7 @@ if (-not $propertyTestsEnabled) {
     exit 2
 }
 
-# One project per run, deliberately.
+# One run per project, deliberately.
 #
 # Running the whole solution in a single `dotnet test` interleaves every
 # assembly's output, and the signals that classify a run - the no-match message,
@@ -60,8 +72,11 @@ if (-not $propertyTestsEnabled) {
 # before reporting", which produced a SKIPPED verdict over a solution whose
 # property tests had passed, and later a SKIPPED verdict over a failed run.
 #
-# Enumerating projects costs one `dotnet test` each and makes the whole class of
-# confusion impossible: one project, one result, no interleaving to untangle.
+# Enumerating projects gives every project its own `dotnet test` and its own
+# result, so there is no interleaving to untangle. When there are two or more
+# targets, only the BUILD is shared: the target projects are built once through
+# a temporary MSBuild project, then each runs with `--no-build` in parallel.
+# A single target, or a shared build that fails, keeps the serial path.
 # @() at every assignment, not inside Get-TestProjects: PowerShell unwraps a
 # one-element array on return, and `.Count` on the resulting string throws under
 # Set-StrictMode. A repo with exactly one test project - the common shape - would
@@ -115,6 +130,48 @@ if ($targets.Count -eq 0) {
     exit 1
 }
 
+function ConvertTo-MsBuildIncludePath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    # MSBuild unescapes %XX before evaluating the item, so every MSBuild special
+    # character in a path has to be encoded. XML escaping follows so the value is
+    # also valid inside the attribute.
+    $escaped = $Path
+    foreach ($ch in @('%', ';', '$', '@', "'", '(', ')', '*', '?')) {
+        $escaped = $escaped.Replace($ch, ('%{0:X2}' -f [int][char]$ch))
+    }
+    return $escaped.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;')
+}
+
+function Write-TestProjectResult {
+    # Shared by the serial and parallel paths: prints the project header and its
+    # captured output, classifies that project's run, and folds it into the run
+    # totals. One project, one result; no two projects share a classification.
+    param(
+        [Parameter(Mandatory)][string]$Target,
+        [string[]]$Output = @(),
+        [int]$ExitCode = 0
+    )
+
+    $name = Split-Path $Target -Leaf
+    Write-Host "Property tests: $name (Category=$Category)..."
+
+    $Output | ForEach-Object { Write-Host $_ }
+
+    $outcome = Get-TestRunOutcome -Output $Output -ExitCode $ExitCode
+    $script:skippedTotal += $outcome.Skipped
+
+    switch ($outcome.Outcome) {
+        'Ran' {
+            $script:ran += $outcome.Executed
+            if ($ExitCode -ne 0) { $script:failed += $name }
+        }
+        'NothingMatched' { }
+        default { $script:unreadable += "$name ($($outcome.Outcome), exit $ExitCode)" }
+    }
+}
+
+$tempBuildDir = $null
 Push-Location $repoRoot
 try {
     $ran = 0
@@ -122,25 +179,117 @@ try {
     $failed = @()
     $unreadable = @()
 
-    foreach ($target in $targets) {
-        $name = Split-Path $target -Leaf
-        Write-Host "Property tests: $name (Category=$Category)..."
+    $sharedBuildOk = $false
 
-        $filterArgs = Get-TestFilterArguments -Project $target -Category $Category
-        $output = dotnet test $target @filterArgs --verbosity minimal 2>&1 | ForEach-Object { $_.ToString() }
-        $exitCode = $LASTEXITCODE
-        $output | ForEach-Object { Write-Host $_ }
+    if ($targets.Count -ge 2) {
+        # Build exactly the target projects once, not the solution: a solution
+        # configuration can leave a project out and --no-build would then test a
+        # stale dll. Restore and Build are two calls on purpose because restore
+        # writes files the build must evaluate afresh.
+        $tempBuildDir = Join-Path ([System.IO.Path]::GetTempPath()) ("property-gate-build-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tempBuildDir -Force | Out-Null
+        $tempBuildProject = Join-Path $tempBuildDir 'property-gate.proj'
 
-        $outcome = Get-TestRunOutcome -Output $output -ExitCode $exitCode
-        $skippedTotal += $outcome.Skipped
-
-        switch ($outcome.Outcome) {
-            'Ran' {
-                $ran += $outcome.Executed
-                if ($exitCode -ne 0) { $failed += $name }
+        $targetItems = @(
+            foreach ($target in $targets) {
+                $include = ConvertTo-MsBuildIncludePath -Path (Resolve-Path -LiteralPath $target).Path
+                "    <Target_ Include=`"$include`" />"
             }
-            'NothingMatched' { }
-            default { $unreadable += "$name ($($outcome.Outcome), exit $exitCode)" }
+        )
+        $buildXml = @(
+            '<Project DefaultTargets="Build">'
+            '  <ItemGroup>'
+            $targetItems
+            '  </ItemGroup>'
+            '  <Target Name="Restore">'
+            '    <MSBuild Projects="@(Target_)" Targets="Restore" BuildInParallel="false" />'
+            '  </Target>'
+            '  <Target Name="Build">'
+            '    <MSBuild Projects="@(Target_)" Targets="Build" BuildInParallel="true" />'
+            '  </Target>'
+            '</Project>'
+        ) -join "`n"
+        [System.IO.File]::WriteAllText($tempBuildProject, $buildXml + "`n", [System.Text.UTF8Encoding]::new($false))
+
+        $restoreExit = 1
+        try {
+            $restoreOutput = @(& dotnet msbuild $tempBuildProject -t:Restore -v:minimal -nologo 2>&1 | ForEach-Object { $_.ToString() })
+            $restoreExit = $LASTEXITCODE
+        }
+        catch {
+            $restoreExit = 1
+        }
+
+        $buildExit = 1
+        if ($restoreExit -eq 0) {
+            try {
+                $buildOutput = @(& dotnet msbuild $tempBuildProject -t:Build -m 2>&1 | ForEach-Object { $_.ToString() })
+                $buildExit = $LASTEXITCODE
+            }
+            catch {
+                $buildExit = 1
+            }
+        }
+
+        if ($restoreExit -eq 0 -and $buildExit -eq 0) {
+            $sharedBuildOk = $true
+        }
+        else {
+            Write-Host 'Property tests: shared build failed - falling back to building each project separately.'
+        }
+    }
+
+    if ($targets.Count -ge 2 -and $sharedBuildOk) {
+        # Filter arguments are computed before the parallel block: functions are
+        # not visible inside ForEach-Object -Parallel. Each run captures its own
+        # output array and exit code, so no project's output is mixed with another's.
+        $testJobs = @(
+            foreach ($target in $targets) {
+                [PSCustomObject]@{
+                    Target = $target
+                    FilterArgs = @(Get-TestFilterArguments -Project $target -Category $Category)
+                }
+            }
+        )
+
+        $testResults = @(
+            $testJobs | ForEach-Object -Parallel {
+                Set-Location -LiteralPath $using:repoRoot
+                $filterArgs = @($_.FilterArgs)
+                $output = @(dotnet test $_.Target --no-build @filterArgs --verbosity minimal 2>&1 | ForEach-Object { $_.ToString() })
+                $exitCode = $LASTEXITCODE
+                [PSCustomObject]@{
+                    Target = $_.Target
+                    Output = $output
+                    ExitCode = $exitCode
+                }
+            } -ThrottleLimit 4
+        )
+
+        $resultsByTarget = @{}
+        foreach ($result in $testResults) {
+            if ($null -ne $result -and $result.Target) {
+                $resultsByTarget[$result.Target] = $result
+            }
+        }
+
+        foreach ($target in $targets) {
+            if ($resultsByTarget.ContainsKey($target)) {
+                $result = $resultsByTarget[$target]
+                Write-TestProjectResult -Target $target -Output @($result.Output) -ExitCode $result.ExitCode
+            }
+            else {
+                # A missing result for a target is unreadable, never a pass.
+                Write-TestProjectResult -Target $target -Output @() -ExitCode 1
+            }
+        }
+    }
+    else {
+        foreach ($target in $targets) {
+            $filterArgs = Get-TestFilterArguments -Project $target -Category $Category
+            $output = dotnet test $target @filterArgs --verbosity minimal 2>&1 | ForEach-Object { $_.ToString() }
+            $exitCode = $LASTEXITCODE
+            Write-TestProjectResult -Target $target -Output @($output) -ExitCode $exitCode
         }
     }
 
@@ -188,4 +337,7 @@ try {
 }
 finally {
     Pop-Location
+    if ($tempBuildDir -and (Test-Path -LiteralPath $tempBuildDir)) {
+        Remove-Item -LiteralPath $tempBuildDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
