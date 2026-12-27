@@ -79,9 +79,9 @@ Mutation (phase 9) is minutes-expensive — run pre-PR or when tests changed. In
 dotnet build --no-restore --verbosity quiet             # Phase 1
 ./scripts/run-roslyn-analyzers.ps1                      # Phase 2
 ./scripts/run-cyclomatic-complexity.ps1                 # Phase 3  (-Threshold 6 at the refactor gate)
-./scripts/run-jetbrains-inspectcode.ps1                 # Phase 4
+./scripts/run-jetbrains-inspectcode.ps1 -NoBuild        # Phase 4
 dotnet test --no-build --verbosity quiet                # Phase 5
-./scripts/run-property-tests.ps1                        # Phase 6
+./scripts/run-property-tests.ps1 -NoBuild               # Phase 6
 ./scripts/run-vulnerable-packages.ps1                   # Phase 7
 dotnet format --verify-no-changes --verbosity quiet     # Phase 8
 pwsh -NoProfile -File ./scripts/run-mutation.ps1            # Phase 9 (pre-PR; --since is unusable from worktrees)
@@ -94,6 +94,12 @@ when a target is outside the solution, its owner cannot be determined, or a
 scoped step fails. Analyzer diagnostics appear only when a project really
 recompiles, so do not substitute a standalone `dotnet build` for these phases;
 the gate scripts are the authoritative invocation.
+
+Phase 4 (InspectCode) and phase 6 (property tests) run with `-NoBuild` in the
+command block above, because phase 1 has just built the same code. Use the
+switch only in that sequence: when a gate runs alone, or after any edit, leave
+it out so the gate builds the current code. The "Re-run from Phase 1 if code
+changed" rule in the fix-and-retry loop below is what keeps this safe.
 
 When output would otherwise flood the conversation, use the named
 **`gate-runner`** profile if the host loads it; otherwise give its bounded brief
