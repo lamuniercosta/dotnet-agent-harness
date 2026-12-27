@@ -546,6 +546,13 @@ function Invoke-AnalyzerBuild {
       owning-project output is returned so a clean result comes from a project
       that really recompiled. An owner without proof that it compiled sends the
       run to the full path.
+
+      When the inputs are unchanged since the last successful build in this
+      worktree, the previous build output is reused instead of compiling again.
+      The key covers the gate common file, solution, targets, configuration,
+      working tree, untracked files and ignored MSBuild files; any failure to
+      compute it, a threshold swap, or an edit during the build prevents reuse
+      or storage. HARNESS_ANALYZER_REUSE=0 disables reuse.
     #>
     param(
         [Parameter(Mandatory)][string]$RepoRoot,
@@ -554,6 +561,11 @@ function Invoke-AnalyzerBuild {
         [switch]$All,
         [scriptblock]$BeforeAnalysis = $null
     )
+
+    $gateCommonPath = $MyInvocation.MyCommand.ScriptBlock.File
+    if ([string]::IsNullOrWhiteSpace($gateCommonPath)) {
+        $gateCommonPath = Join-Path $PSScriptRoot '_gate-common.ps1'
+    }
 
     $repoFull = [System.IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
     $solutionFull = if ([System.IO.Path]::IsPathRooted($SolutionPath)) {
@@ -564,6 +576,7 @@ function Invoke-AnalyzerBuild {
     }
 
     $script:beforeAnalysisRan = $false
+    $buildState = @{ ModeLine = $null }
     $runBeforeAnalysis = {
         if ($null -ne $BeforeAnalysis -and -not $script:beforeAnalysisRan) {
             & $BeforeAnalysis
@@ -580,18 +593,20 @@ function Invoke-AnalyzerBuild {
 
     $writeModeLine = {
         param([string]$Mode, [string[]]$Projects, [string]$Reason = '')
-        if ($Mode -eq 'scoped') {
+        $line = if ($Mode -eq 'scoped') {
             $relative = @($Projects | ForEach-Object {
                 $p = if ([System.IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $repoFull $_ }
                 [System.IO.Path]::GetRelativePath($repoFull, $p).Replace('\', '/')
             })
-            Write-Host "Analyzer build: mode=scoped; rebuilt: $($relative -join ', ')"
+            "Analyzer build: mode=scoped; rebuilt: $($relative -join ', ')"
         }
         else {
             $why = ($Reason -replace '\r?\n', ' ').Trim()
             if ([string]::IsNullOrWhiteSpace($why)) { $why = 'unspecified' }
-            Write-Host "Analyzer build: mode=full ($why); rebuilt: all solution projects"
+            "Analyzer build: mode=full ($why); rebuilt: all solution projects"
         }
+        $buildState.ModeLine = $line
+        Write-Host $line
     }
 
     $testAnalyzerOnly = {
@@ -605,6 +620,247 @@ function Invoke-AnalyzerBuild {
             if ($remaining -match '(?i):\s*error\s+[A-Z]+\d+' -or $remaining -match '(?i)\berror\s*:') { return $false }
         }
         return $hasAnalyzer
+    }
+
+    # The key is every input MSBuild and the gates read: relevant environment
+    # variables (hashed, never stored), the git tree and diff, untracked files,
+    # hashed ignored files, config files in parent folders up to the drive
+    # root, and the threshold-swap stamp. Any failure to read one of them, a
+    # submodule (mode 160000) or a tracked symlink (mode 120000), or a
+    # symlinked hashed file returns $null: no key
+    # means no reuse and no store. Restore output (obj/project.assets.json) is
+    # deliberately not fingerprinted: both build paths restore between the
+    # before and after keys, so its content is not stable enough to trust.
+    $computeKey = {
+        try {
+            $inside = @(& git -C $repoFull rev-parse --is-inside-work-tree 2>$null)
+            if ($LASTEXITCODE -ne 0 -or ($inside | Select-Object -First 1) -ne 'true') { return $null }
+            $topOut = @(& git -C $repoFull rev-parse --show-toplevel 2>$null)
+            if ($LASTEXITCODE -ne 0 -or -not $topOut) { return $null }
+            $top = [System.IO.Path]::GetFullPath((($topOut | Select-Object -First 1).ToString().Trim())).TrimEnd('\', '/')
+            if (-not [string]::Equals($top, $repoFull, [System.StringComparison]::OrdinalIgnoreCase)) { return $null }
+
+            $lsV = @(& git -C $repoFull ls-files -v 2>$null)
+            if ($LASTEXITCODE -ne 0) { return $null }
+            # Case matters: "H" is a normal file, "h" and "S" hide edits from git diff.
+            foreach ($line in $lsV) {
+                if ($line -cmatch '^([a-z]|S) ') { return $null }
+            }
+
+            $lsS = @(& git -C $repoFull ls-files -s 2>$null)
+            if ($LASTEXITCODE -ne 0) { return $null }
+            foreach ($line in $lsS) {
+                if ($line -cmatch '^(160000|120000) ') { return $null }
+            }
+
+            $treeOut = @(& git -C $repoFull rev-parse 'HEAD^{tree}' 2>$null)
+            if ($LASTEXITCODE -ne 0 -or -not $treeOut) { return $null }
+            $tree = ($treeOut | Select-Object -First 1).ToString().Trim()
+
+            $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('analyzer-build-key-' + [guid]::NewGuid().ToString('N'))
+            [System.IO.Directory]::CreateDirectory($tempDir) | Out-Null
+            try {
+                $diffFile = Join-Path $tempDir 'diff.bin'
+                & git -C $repoFull diff HEAD --binary --no-ext-diff --no-textconv "--output=$diffFile" 2>$null | Out-Null
+                if ($LASTEXITCODE -ne 0) { return $null }
+                # Assigned directly: an empty array returned from an "if" expression becomes $null,
+                # and an unchanged tree has an empty diff.
+                [byte[]]$diffBytes = @()
+                if (Test-Path -LiteralPath $diffFile) { $diffBytes = [System.IO.File]::ReadAllBytes($diffFile) }
+                $diffHash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($diffBytes)).ToLowerInvariant()
+            }
+            finally {
+                Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+
+            $splitZ = {
+                param($Raw)
+                if ($null -eq $Raw) { return @() }
+                return @(((@($Raw) -join "`n") -split "`0") | Where-Object { $_ -ne '' })
+            }
+
+            $testNotReparse = {
+                param([string]$NormRel)
+                $info = [System.IO.FileInfo]::new((Join-Path $repoFull $NormRel))
+                if ($null -ne $info.LinkTarget) { return $false }
+                return (-not ($info.Attributes -band [System.IO.FileAttributes]::ReparsePoint))
+            }
+
+            $untrackedRaw = & git -C $repoFull ls-files --others --exclude-standard -z 2>$null
+            if ($LASTEXITCODE -ne 0) { return $null }
+            $untracked = @(& $splitZ $untrackedRaw | Sort-Object)
+            $untrackedLines = @()
+            foreach ($rel in $untracked) {
+                $norm = $rel.Replace('\', '/')
+                if (-not (& $testNotReparse $norm)) { return $null }
+                $hashOut = @(& git -C $repoFull hash-object -- $norm 2>$null)
+                if ($LASTEXITCODE -ne 0 -or -not $hashOut) { return $null }
+                $value = ($hashOut | Select-Object -First 1).ToString().Trim()
+                if ([string]::IsNullOrWhiteSpace($value)) { return $null }
+                $untrackedLines += "$norm`t$value"
+            }
+
+            $ignoredRaw = & git -C $repoFull ls-files --others --ignored --exclude-standard -z 2>$null
+            if ($LASTEXITCODE -ne 0) { return $null }
+            $ignored = @(& $splitZ $ignoredRaw | Sort-Object)
+            $ignoredLines = @()
+            foreach ($rel in $ignored) {
+                $norm = $rel.Replace('\', '/')
+                if ($norm -match '(^|/)(bin|obj|node_modules)(/|$)') { continue }
+                $leaf = [System.IO.Path]::GetFileName($norm)
+                $isHashedName = $leaf -ieq '.editorconfig' -or $leaf -ieq 'NuGet.config' -or
+                    $leaf -ieq 'global.json' -or $leaf -ieq 'packages.lock.json' -or
+                    $leaf -ieq 'stylecop.json' -or $leaf -ieq 'CodeMetricsConfig.txt' -or
+                    $leaf -imatch '^BannedSymbols.*\.txt$'
+                if (-not ($isHashedName -or $leaf -imatch '\.(props|targets|user|globalconfig|rsp|cs|razor|cshtml|resx|csproj|sln|slnx|ruleset)$')) { continue }
+                if (-not (& $testNotReparse $norm)) { return $null }
+                $hashOut = @(& git -C $repoFull hash-object -- $norm 2>$null)
+                if ($LASTEXITCODE -ne 0 -or -not $hashOut) { return $null }
+                $value = ($hashOut | Select-Object -First 1).ToString().Trim()
+                if ([string]::IsNullOrWhiteSpace($value)) { return $null }
+                $ignoredLines += "$norm`t$value"
+            }
+
+            $parentLines = @()
+            $parentConfigNames = @('.editorconfig', '.globalconfig', 'Directory.Build.props',
+                'Directory.Build.targets', 'Directory.Packages.props', 'Directory.Build.rsp',
+                'NuGet.config', 'global.json')
+            $parentDir = Split-Path $repoFull -Parent
+            while (-not [string]::IsNullOrEmpty($parentDir)) {
+                foreach ($configName in $parentConfigNames) {
+                    $candidate = Join-Path $parentDir $configName
+                    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+                    try {
+                        $candidateInfo = [System.IO.FileInfo]::new($candidate)
+                        if ($null -ne $candidateInfo.LinkTarget -or
+                            ($candidateInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $null }
+                        [byte[]]$candidateBytes = [System.IO.File]::ReadAllBytes($candidate)
+                    }
+                    catch { return $null }
+                    $candidateHash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($candidateBytes)).ToLowerInvariant()
+                    $parentLines += "$candidate`t$candidateHash"
+                }
+                $nextParent = Split-Path $parentDir -Parent
+                if ([string]::IsNullOrEmpty($nextParent) -or $nextParent -eq $parentDir) { break }
+                $parentDir = $nextParent
+            }
+
+            $stampLines = @()
+            $gitDirOut = @(& git -C $repoFull rev-parse --absolute-git-dir 2>$null)
+            if ($LASTEXITCODE -ne 0 -or -not $gitDirOut) { return $null }
+            $stampGitDir = ($gitDirOut | Select-Object -First 1).ToString().Trim()
+            $stampPath = Join-Path (Join-Path $stampGitDir 'harness-cache') 'threshold-swap-stamp.txt'
+            $stampContent = ''
+            if (Test-Path -LiteralPath $stampPath -PathType Leaf) {
+                $stampContent = (Get-Content -LiteralPath $stampPath -Raw -ErrorAction Stop).Trim()
+            }
+            $stampLines += "threshold_swap_stamp=$stampContent"
+
+            Push-Location $repoFull
+            try {
+                $versionOut = @(& dotnet --version 2>&1 | ForEach-Object { $_.ToString() })
+                $versionExit = $LASTEXITCODE
+            }
+            finally { Pop-Location }
+            if ($versionExit -ne 0 -or -not $versionOut) { return $null }
+            $dotnetVersion = ($versionOut -join ' ').Trim()
+
+            $commonBytes = [System.IO.File]::ReadAllBytes($gateCommonPath)
+            $commonHash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($commonBytes)).ToLowerInvariant()
+            $sortedTargets = @($TargetFiles | ForEach-Object { $_.Replace('\', '/') } | Sort-Object)
+            $config = if ($null -eq $env:Configuration) { '<unset>' } else { $env:Configuration }
+            $platform = if ($null -eq $env:Platform) { '<unset>' } else { $env:Platform }
+
+            # Only a hash of the matching variables reaches the key, so no value
+            # is stored on disk. DOTNET_CLI_UI_LANGUAGE is set by this file
+            # itself (line 15) to a constant, so it is left out.
+            $exactEnvNames = @('Configuration', 'Platform', 'TargetFramework', 'RuntimeIdentifier',
+                'LangVersion', 'Nullable', 'DefineConstants', 'NoWarn', 'WarningLevel')
+            $prefixEnvNames = @('RunAnalyzers', 'Analysis', 'EnforceCodeStyle', 'TreatWarnings', 'Warnings', 'CodeAnalysis')
+            $envLines = @(
+                [Environment]::GetEnvironmentVariables().GetEnumerator() |
+                    Where-Object {
+                        $envName = [string]$_.Key
+                        if ($envName -ieq 'DOTNET_CLI_UI_LANGUAGE') { return $false }
+                        if ($envName -imatch '^(MSBUILD|DOTNET_|NUGET_|COMPLUS_)') { return $true }
+                        if ($exactEnvNames -icontains $envName) { return $true }
+                        foreach ($prefix in $prefixEnvNames) {
+                            if ($envName.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+                        }
+                        return $false
+                    } |
+                    Sort-Object { [string]$_.Key } |
+                    ForEach-Object { '{0}={1}' -f [string]$_.Key, [string]$_.Value }
+            )
+            $envBytes = [System.Text.Encoding]::UTF8.GetBytes(($envLines -join "`n"))
+            $envHash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($envBytes)).ToLowerInvariant()
+
+            $parts = [System.Collections.Generic.List[string]]::new()
+            $parts.Add('schema=2')
+            $parts.Add("gate_common_sha256=$commonHash")
+            $parts.Add("solution=$solutionFull")
+            foreach ($t in $sortedTargets) { $parts.Add("target=$t") }
+            $parts.Add("all=$([bool]$All)")
+            $parts.Add("dotnet_version=$dotnetVersion")
+            $parts.Add("configuration=$config")
+            $parts.Add("platform=$platform")
+            $parts.Add("head_tree=$tree")
+            $parts.Add("diff_sha256=$diffHash")
+            foreach ($line in $untrackedLines) { $parts.Add("untracked=$line") }
+            foreach ($line in $ignoredLines) { $parts.Add("ignored_build_file=$line") }
+            foreach ($line in $parentLines) { $parts.Add("parent_config=$line") }
+            foreach ($line in $stampLines) { $parts.Add($line) }
+            $parts.Add("env_sha256=$envHash")
+
+            $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes(($parts -join "`n"))
+            return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($payloadBytes)).ToLowerInvariant()
+        }
+        catch {
+            return $null
+        }
+    }
+
+    $key = & $computeKey
+    if ($key -and $null -eq $BeforeAnalysis -and $env:HARNESS_ANALYZER_REUSE -ne '0') {
+        try {
+            $gitDirOut = @(& git -C $repoFull rev-parse --absolute-git-dir 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $gitDirOut) {
+                $gitDir = ($gitDirOut | Select-Object -First 1).ToString().Trim()
+                $candidateCache = Join-Path (Join-Path $gitDir 'harness-cache') 'analyzer-build.json'
+                if (Test-Path -LiteralPath $candidateCache -PathType Leaf) {
+                    $raw = Get-Content -LiteralPath $candidateCache -Raw -ErrorAction Stop
+                    if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                        $entry = $raw | ConvertFrom-Json -ErrorAction Stop
+                        if ($entry.key -is [string] -and $entry.key -eq $key -and
+                            $entry.ModeLine -is [string] -and $entry.Mode -is [string] -and
+                            ($entry.ExitCode -is [int] -or $entry.ExitCode -is [long]) -and
+                            $null -ne $entry.Output) {
+                            # ConvertFrom-Json has already made this a UTC DateTime. Parsing it again
+                            # would lose the kind and shift it by the local UTC offset.
+                            $created = if ($entry.createdUtc -is [DateTime]) { $entry.createdUtc.ToUniversalTime() }
+                            else {
+                                [DateTime]::Parse($entry.createdUtc, [System.Globalization.CultureInfo]::InvariantCulture,
+                                    [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                            }
+                            $now = [DateTime]::UtcNow
+                            if ($created -le $now -and ($now - $created) -lt [TimeSpan]::FromMinutes(60)) {
+                                $outputLines = [string[]]@($entry.Output | ForEach-Object { [string]$_ })
+                                $localTime = $created.ToLocalTime().ToString('HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+                                Write-Host "Analyzer build: reused the build from $localTime, nothing changed since (was: $($entry.ModeLine))"
+                                return [PSCustomObject]@{
+                                    Output   = [string[]]$outputLines
+                                    ExitCode = [int]$entry.ExitCode
+                                    Mode     = [string]$entry.Mode
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch {
+            # An unreadable cache entry is ignored; the gate builds as usual.
+        }
     }
 
     $runFullBuild = {
@@ -630,6 +886,7 @@ function Invoke-AnalyzerBuild {
 
     $owners = @()
     $canScope = $false
+    $result = $null
 
     if ($All) {
         $fullReason = '-All requested'
@@ -940,7 +1197,7 @@ function Invoke-AnalyzerBuild {
 
         if (-not $ownerFallback) {
             & $writeModeLine 'scoped' $owners
-            return [PSCustomObject]@{
+            $result = [PSCustomObject]@{
                 Output   = [string[]]$collected
                 ExitCode = [int]$scopedExit
                 Mode     = 'scoped'
@@ -948,9 +1205,50 @@ function Invoke-AnalyzerBuild {
         }
     }
 
-    # Full path: the restore + --no-incremental solution build.
-    & $runBeforeAnalysis
-    return & $runFullBuild
+    if ($null -eq $result) {
+        # Full path: the restore + --no-incremental solution build.
+        & $runBeforeAnalysis
+        $result = & $runFullBuild
+    }
+
+    if ($key -and $null -eq $BeforeAnalysis -and $env:HARNESS_ANALYZER_REUSE -ne '0' -and
+        ($result.ExitCode -eq 0 -or (& $testAnalyzerOnly $result.Output $result.ExitCode))) {
+        try {
+            $afterKey = & $computeKey
+            if ($afterKey -and $afterKey -eq $key) {
+                $gitDirOut = @(& git -C $repoFull rev-parse --absolute-git-dir 2>$null)
+                if ($LASTEXITCODE -ne 0 -or -not $gitDirOut) { throw 'could not resolve git dir for the cache' }
+                $gitDir = ($gitDirOut | Select-Object -First 1).ToString().Trim()
+                $cacheDir = Join-Path $gitDir 'harness-cache'
+                [System.IO.Directory]::CreateDirectory($cacheDir) | Out-Null
+                $cacheFile = Join-Path $cacheDir 'analyzer-build.json'
+                $tempFile = Join-Path $cacheDir ('analyzer-build.' + [guid]::NewGuid().ToString('N') + '.tmp')
+                try {
+                    $entry = [PSCustomObject]@{
+                        key        = $key
+                        createdUtc = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+                        Mode       = [string]$result.Mode
+                        ExitCode   = [int]$result.ExitCode
+                        Output     = @($result.Output)
+                        ModeLine   = [string]$buildState.ModeLine
+                    }
+                    $json = $entry | ConvertTo-Json -Depth 6
+                    [System.IO.File]::WriteAllText($tempFile, $json, [System.Text.UTF8Encoding]::new($false))
+                    [System.IO.File]::Move($tempFile, $cacheFile, $true)
+                }
+                finally {
+                    if (Test-Path -LiteralPath $tempFile) {
+                        Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
+        catch {
+            Write-Warning "Analyzer build cache: could not store entry: $($_.Exception.Message)"
+        }
+    }
+
+    return $result
 }
 
 function Assert-GateWired {

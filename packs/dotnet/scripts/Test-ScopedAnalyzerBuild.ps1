@@ -106,6 +106,8 @@ function Invoke-Gate {
     )
 
     $env:HARNESS_REPO_ROOT = $Repo
+    $priorReuse = [Environment]::GetEnvironmentVariable('HARNESS_ANALYZER_REUSE')
+    [Environment]::SetEnvironmentVariable('HARNESS_ANALYZER_REUSE', '0')
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $out = & pwsh -NoProfile -File (Join-Path $GateDir $Script) @GateArgs 2>&1 | Out-String
@@ -114,6 +116,7 @@ function Invoke-Gate {
     finally {
         $watch.Stop()
         Remove-Item Env:\HARNESS_REPO_ROOT -ErrorAction SilentlyContinue
+        [Environment]::SetEnvironmentVariable('HARNESS_ANALYZER_REUSE', $priorReuse)
     }
 
     return [PSCustomObject]@{

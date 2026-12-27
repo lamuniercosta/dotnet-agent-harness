@@ -30,6 +30,8 @@ means a consuming repo's gates may start failing on code that previously passed.
 
 ### Changed
 
+- **The Roslyn and complexity gates reuse one analyzer build when the tree has not changed.** `Invoke-AnalyzerBuild` in `_gate-common.ps1` caches the last successful build's output in the worktree's git directory and reuses it on the next gate run. Any difference in the tree forces a rebuild, as does an entry older than 60 minutes. Set `HARNESS_ANALYZER_REUSE=0` to switch reuse off. `Test-AnalyzerBuildReuse.ps1` covers the contract and is registered in CI.
+
 - **The property gate builds every target test project once and runs their tests side by side.** `run-property-tests.ps1` still keeps one run and one result per project, but with two or more targets it now builds just those target projects through a temporary MSBuild project (`dotnet msbuild <file> -t:Restore`, then `-t:Build -m`), instead of restoring and building once per project. A failed shared build prints one line and falls back to today's serial `dotnet test` path, keeping the same verdict code. Otherwise each target runs `dotnet test <project> --no-build`, at most four at a time, with its own captured output and exit code, and the results print in target order. `Test-PropertyGate.ps1` covers the shared build, fallback, stale-build, failure, no-test and ordering cases, and is registered in CI and `install-gates.ps1`.
 
 - **`run-web-gates.ps1` runs lint, `tsc --noEmit`, `test:run` and `build` in parallel by default**, capturing each step's output and printing it in order once all four finish, so every failure is named in one run; `-Serial` keeps the old one-at-a-time behaviour. `Test-WebGates.ps1` covers the parallel contract with fake steps.

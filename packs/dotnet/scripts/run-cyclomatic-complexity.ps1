@@ -66,6 +66,31 @@ function Get-ConfiguredThreshold {
     return 15
 }
 
+function Write-ThresholdSwapStamp {
+    param([string]$RepoRoot)
+
+    # A fresh stamp before the swap and before restoring it changes the reuse
+    # key of any overlapping normal run, so it stores nothing built against
+    # the swapped CodeMetricsConfig.txt. Same file _gate-common.ps1 reads.
+    # Outside a git work tree no reuse ever happens, so there is no stamp
+    # to write; only a failed write inside a git tree is an error.
+    $insideOut = @(& git -C $RepoRoot rev-parse --is-inside-work-tree 2>$null)
+    $insideExit = $LASTEXITCODE
+    if ($insideExit -ne 0 -or -not $insideOut) { return }
+    if (($insideOut | Select-Object -First 1).ToString().Trim() -ne 'true') { return }
+    try {
+        $gitDirOut = @(& git -C $RepoRoot rev-parse --absolute-git-dir 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $gitDirOut) { throw 'could not resolve the git directory' }
+        $gitDir = ($gitDirOut | Select-Object -First 1).ToString().Trim()
+        $cacheDir = Join-Path $gitDir 'harness-cache'
+        [System.IO.Directory]::CreateDirectory($cacheDir) | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $cacheDir 'threshold-swap-stamp.txt'), [guid]::NewGuid().ToString('N'))
+    }
+    catch {
+        throw "could not write the threshold-swap stamp in $RepoRoot ($($_.Exception.Message)); refusing to swap CodeMetricsConfig.txt without it."
+    }
+}
+
 function Parse-Ca1502Issue {
     <#
       Locale-tolerant. The CA1502 message body is translated, so rather than
@@ -155,6 +180,7 @@ $beforeAnalysis = {
     if ($swapped -eq $backup) {
         $swapped = $backup.TrimEnd() + "`nCA1502: $threshold`n"
     }
+    Write-ThresholdSwapStamp -RepoRoot $repoRoot
     $swapState.WriteTime = (Get-Item -LiteralPath $configPath).LastWriteTimeUtc
     $swapState.Backup = $backup
     Set-Content -Path $configPath -Value $swapped -NoNewline
@@ -171,8 +197,17 @@ try {
         Write-Host "Cyclomatic complexity: checking full solution (threshold > $threshold)."
     }
 
-    Write-Host 'Cyclomatic complexity: building solution (this may take a minute)...'
-    $build = Invoke-AnalyzerBuild -RepoRoot $repoRoot -SolutionPath $solutionPath -TargetFiles $targetFiles -All:$All -BeforeAnalysis $beforeAnalysis
+    Write-Host 'Cyclomatic complexity: checking analyzer build output (compiles if inputs changed; this may take a minute)...'
+    $buildArgs = @{
+        RepoRoot = $repoRoot
+        SolutionPath = $solutionPath
+        TargetFiles = $targetFiles
+        All = [bool]$All
+    }
+    if ($swapState.Needed) {
+        $buildArgs.BeforeAnalysis = $beforeAnalysis
+    }
+    $build = Invoke-AnalyzerBuild @buildArgs
     $buildOutput = $build.Output
     $buildExit = $build.ExitCode
 
@@ -226,9 +261,15 @@ try {
 finally {
     Pop-Location
     if ($null -ne $swapState.Backup) {
+        $stampError = $null
+        try { Write-ThresholdSwapStamp -RepoRoot $repoRoot }
+        catch { $stampError = $_.Exception.Message }
         Set-Content -Path $configPath -Value $swapState.Backup -NoNewline
         # Every project lists this file as an input. A new timestamp on unchanged
         # content would make the next incremental build recompile the solution.
         (Get-Item -LiteralPath $configPath).LastWriteTimeUtc = $swapState.WriteTime
+        if ($null -ne $stampError) {
+            throw "CodeMetricsConfig.txt was restored, but the threshold-swap stamp could not be written before restoring it: $stampError"
+        }
     }
 }
