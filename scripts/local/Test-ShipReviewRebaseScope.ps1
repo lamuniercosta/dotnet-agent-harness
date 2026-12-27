@@ -152,10 +152,19 @@ try {
         $freshnessProof.Ok `
         $freshnessProof.Detail
 
-    $baseProof = Test-BranchBasedOnOriginMain -RepoRoot $repoRoot
-    Assert-That 'branch is based on origin/main' `
+    # Fixture repos only. Against this checkout the result depends on when main last
+    # moved, so merging two PRs minutes apart failed the first one's run on main.
+    $baseProof = Test-BranchBasedOnOriginMain -RepoRoot $cleanRoot
+    Assert-That 'branch rebased onto origin/main is accepted' `
         ($baseProof.Ok -and -not [string]::IsNullOrWhiteSpace($baseProof.Detail)) `
         $baseProof.Detail
+
+    # The freshness proof above advanced origin/main past this fixture's feature branch.
+    $behindCheckout = Invoke-GitAtRoot -RepoRoot $freshRoot -ArgumentList @('checkout','-q','feature')
+    $behind = Test-BranchBasedOnOriginMain -RepoRoot $freshRoot
+    Assert-That 'branch behind an advanced origin/main fails closed' `
+        ($behindCheckout.Ok -and (-not $behind.Ok) -and ($behind.Detail -match 'is-ancestor')) `
+        "checkout=$($behindCheckout.Ok) $($behind.Detail)"
 
     $n1Root = New-TempRepoRoot
     New-ShipReviewRebaseFixtureRepo -Root $n1Root -Scenario clean | Out-Null
