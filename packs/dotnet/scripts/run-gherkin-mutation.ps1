@@ -64,6 +64,26 @@ if (-not $acceptanceProject) {
     exit 1
 }
 
+$scenarios = @()
+foreach ($featureFile in $featureFiles) {
+    $lines = @(Get-Content -Path $featureFile.FullName)
+    foreach ($range in @(Get-ScenarioLineRanges -Lines $lines)) {
+        $scenarios += [PSCustomObject]@{
+            File  = $featureFile
+            Lines = $lines
+            Name  = $range.Name
+            Start = $range.Start
+            End   = $range.End
+        }
+    }
+}
+
+if ($scenarios.Count -eq 0) {
+    Write-Host "Gherkin mutation: GATE COULD NOT RUN - no scenarios found in $($featureFiles.Count) .feature file(s)."
+    Write-Host '  Nothing was verified - this gate recognises only Scenario: and Scenario Outline: headings.'
+    exit 1
+}
+
 Write-Host 'Gherkin mutation: building acceptance tests...'
 Push-Location $repoRoot
 try {
@@ -71,20 +91,6 @@ try {
     if ($LASTEXITCODE -ne 0) {
         Write-Host 'Gherkin mutation: build failed.'
         exit 1
-    }
-
-    $scenarios = @()
-    foreach ($featureFile in $featureFiles) {
-        $lines = @(Get-Content -Path $featureFile.FullName)
-        foreach ($range in @(Get-ScenarioLineRanges -Lines $lines)) {
-            $scenarios += [PSCustomObject]@{
-                File  = $featureFile
-                Lines = $lines
-                Name  = $range.Name
-                Start = $range.Start
-                End   = $range.End
-            }
-        }
     }
 
     # Baseline first, per scenario. Non-zero from `dotnet test` can mean the

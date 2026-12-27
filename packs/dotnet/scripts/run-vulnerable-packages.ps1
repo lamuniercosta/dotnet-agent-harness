@@ -93,10 +93,12 @@ if ($exit -ne 0) {
     exit 1
 }
 
-# --format json arrived in .NET 9; fall back to text parsing on older SDKs.
 $findings = @()
 $json = $null
-try { $json = $raw | Out-String | ConvertFrom-Json } catch { $json = $null }
+# $raw merges stderr (2>&1), so a harmless warning there would break the parse.
+# Parse only the stdout part; stderr items arrive as ErrorRecord objects.
+$stdoutText = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }) | Out-String
+try { $json = $stdoutText | ConvertFrom-Json } catch { $json = $null }
 
 if ($json -and $json.PSObject.Properties.Name -contains 'projects') {
     # A scan that enumerated no projects examined nothing, and "found no
@@ -138,18 +140,9 @@ if ($json -and $json.PSObject.Properties.Name -contains 'projects') {
     }
 }
 else {
-    # Text fallback: "   > Package.Name   1.2.3   1.2.3   High   https://..."
-    foreach ($line in ($raw -split "`r?`n")) {
-        if ($line -match '^\s*>\s+(\S+)\s+(\S+)\s+(\S+)\s+(Low|Moderate|High|Critical)\s+(\S+)') {
-            $findings += [PSCustomObject]@{
-                Project  = ''
-                Package  = $Matches[1]
-                Version  = $Matches[3]
-                Severity = $Matches[4]
-                Advisory = $Matches[5]
-            }
-        }
-    }
+    Write-Host 'GATE COULD NOT RUN: the scan did not return a readable JSON report.' -ForegroundColor Red
+    Write-Host ($raw | Out-String)
+    exit 1
 }
 
 $blocking = @($findings | Where-Object {

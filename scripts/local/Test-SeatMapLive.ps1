@@ -1165,10 +1165,6 @@ $worktreeMaestri = Join-Path $repoRoot '.maestri'
 $worktreeRoles = Join-Path $worktreeMaestri 'roles'
 $hadWorktreeMaestri = Test-Path -LiteralPath $worktreeMaestri
 $hadWorktreeRoles = Test-Path -LiteralPath $worktreeRoles
-$dev234AnvilRoleFile = $null
-$dev234AnvilRoleHadFile = $false
-$dev234AnvilRolePriorBytes = $null
-$dev234AnvilRoleDirExisted = $false
 
 if ($RolePromptOnly) {
     Write-Host 'Test-SeatMapLive -RolePromptOnly (isolated RolesDir)'
@@ -2464,16 +2460,9 @@ try {
     Write-NoteStubs -WsDir $dev234WsDir
     $dev234MapPath = Join-Path $dev234WsDir 'seat-map.json'
 
-    # B2: snapshot Anvil role bytes before isolated writes; restore in finally
     $dev234AnvilRoleDir = Join-Path $repoRoot '.maestri' 'roles' 'BA23D857-A79B-4128-B154-8D05C3D5DC31'
-    $dev234AnvilRoleDirExisted = Test-Path -LiteralPath $dev234AnvilRoleDir
-    $dev234AnvilRoleFile = Join-Path $dev234AnvilRoleDir 'role.json'
-    $dev234AnvilRoleHadFile = Test-Path -LiteralPath $dev234AnvilRoleFile
-    if ($dev234AnvilRoleHadFile) {
-        $dev234AnvilRolePriorBytes = [System.IO.File]::ReadAllBytes($dev234AnvilRoleFile)
-    }
     New-Item -ItemType Directory -Path $dev234AnvilRoleDir -Force | Out-Null
-    $anvilRoleFile = $dev234AnvilRoleFile
+    $anvilRoleFile = Join-Path $dev234AnvilRoleDir 'role.json'
     $dev234InvalidTierLiteral = "Seat 'Anvil' measured/cleared rung 'floor' has invalid tier"
     $dev234NoFloorLiteral = "Seat 'Anvil' has no capable runtime floor"
 
@@ -2710,20 +2699,6 @@ finally {
                 if (Test-Path -LiteralPath $parent) {
                     $remaining = @(Get-ChildItem -LiteralPath $parent -Force -ErrorAction SilentlyContinue)
                     if ($remaining.Count -eq 0) { Remove-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue }
-                }
-            }
-        }
-    }
-    if ($null -ne $dev234AnvilRoleFile) {
-        if ($dev234AnvilRoleHadFile) {
-            [System.IO.File]::WriteAllBytes($dev234AnvilRoleFile, $dev234AnvilRolePriorBytes)
-        }
-        elseif (Test-Path -LiteralPath $dev234AnvilRoleFile) {
-            Remove-Item -LiteralPath $dev234AnvilRoleFile -Force -ErrorAction SilentlyContinue
-            if (-not $dev234AnvilRoleDirExisted -and (Test-Path -LiteralPath $dev234AnvilRoleDir)) {
-                $dev234RoleDirRemaining = @(Get-ChildItem -LiteralPath $dev234AnvilRoleDir -Force -ErrorAction SilentlyContinue)
-                if ($dev234RoleDirRemaining.Count -eq 0) {
-                    Remove-Item -LiteralPath $dev234AnvilRoleDir -Force -ErrorAction SilentlyContinue
                 }
             }
         }

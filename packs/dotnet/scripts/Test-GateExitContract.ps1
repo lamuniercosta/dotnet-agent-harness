@@ -294,6 +294,55 @@ try {
     Assert-That 'vulnerable-packages: says it could not run' `
         ($r.Output -match 'GATE COULD NOT RUN')
 
+    $notJsonScan = Join-Path $repo 'not-json-scan.txt'
+    Set-Content -LiteralPath $notJsonScan -Encoding UTF8 -Value 'Welcome to .NET! this is not json'
+    $env:HARNESS_VULN_FIXTURE = $notJsonScan
+    $r = Invoke-Gate -Repo $repo -Script 'run-vulnerable-packages.ps1'
+    Remove-Item Env:\HARNESS_VULN_FIXTURE -ErrorAction SilentlyContinue
+
+    Assert-That 'vulnerable-packages: a non-JSON report exits 1 with GATE COULD NOT RUN' `
+        ($r.Exit -eq 1 -and $r.Output -match 'GATE COULD NOT RUN') `
+        "exit $($r.Exit) - an unreadable report must not fall through to a text parser that matches nothing"
+
+    $noProjectsScan = Join-Path $repo 'no-projects-scan.json'
+    Set-Content -LiteralPath $noProjectsScan -Encoding UTF8 -Value '{ "version": 1 }'
+    $env:HARNESS_VULN_FIXTURE = $noProjectsScan
+    $r = Invoke-Gate -Repo $repo -Script 'run-vulnerable-packages.ps1'
+    Remove-Item Env:\HARNESS_VULN_FIXTURE -ErrorAction SilentlyContinue
+
+    Assert-That 'vulnerable-packages: JSON without projects exits 1 with GATE COULD NOT RUN' `
+        ($r.Exit -eq 1 -and $r.Output -match 'GATE COULD NOT RUN') `
+        "exit $($r.Exit) - a report with no projects property is not a clean scan"
+
+    $cleanScan = Join-Path $repo 'clean-scan.json'
+    Set-Content -LiteralPath $cleanScan -Encoding UTF8 -Value '{ "version": 1, "projects": [ { "path": "Sample.csproj" } ] }'
+    $env:HARNESS_VULN_FIXTURE = $cleanScan
+    $r = Invoke-Gate -Repo $repo -Script 'run-vulnerable-packages.ps1'
+    Remove-Item Env:\HARNESS_VULN_FIXTURE -ErrorAction SilentlyContinue
+
+    Assert-That 'vulnerable-packages: a readable clean report still exits 0 with PASS' `
+        ($r.Exit -eq 0 -and $r.Output -match 'PASS') `
+        "exit $($r.Exit) - the readable-report control must still pass"
+
+    # Gherkin mutation: a .feature file with no recognised scenario verifies
+    # nothing, so it must not report "passed (no survivors)".
+    $specsDir = Join-Path $repo 'specs'
+    New-Item -ItemType Directory -Path $specsDir -Force | Out-Null
+    $emptyFeature = Join-Path $specsDir 'nothing.feature'
+    Set-Content -LiteralPath $emptyFeature -Encoding UTF8 -Value 'Feature: Nothing here'
+    $stubProject = Join-Path $repo 'Sample.csproj'
+    try {
+        $r = Invoke-Gate -Repo $repo -Script 'run-gherkin-mutation.ps1' -GateArgs @('-Project', $stubProject)
+        Assert-That 'gherkin-mutation: .feature files with no scenarios exit 1 with GATE COULD NOT RUN' `
+            ($r.Exit -eq 1 -and $r.Output -match 'GATE COULD NOT RUN' -and $r.Output -match 'no scenarios') `
+            "exit $($r.Exit) - examining no scenarios must not pass. Output: $($r.Output.Trim())"
+    }
+    finally {
+        Remove-Item -LiteralPath $emptyFeature -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath "$emptyFeature.mutation.bak" -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $specsDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     # The legacy `fail` key acts as this gate's enable switch. Turning it off
     # verifies nothing, so it follows the same disabled-gate contract as
     # InspectCode and property tests.
