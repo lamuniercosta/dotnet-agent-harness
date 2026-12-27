@@ -100,7 +100,7 @@ try {
         $targetFiles | ForEach-Object { Write-Host "  $_" }
     }
 
-    Write-Host 'Roslyn analyzers: building solution (this may take a minute)...'
+    Write-Host 'Roslyn analyzers: checking analyzer build output (compiles if inputs changed; this may take a minute)...'
     $build = Invoke-AnalyzerBuild -RepoRoot $repoRoot -SolutionPath $solutionPath -TargetFiles $targetFiles -All:$All
     $buildOutput = $build.Output
     $buildExit = $build.ExitCode

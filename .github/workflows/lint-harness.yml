@@ -630,6 +630,14 @@ jobs:
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-ScopedAnalyzerBuild.ps1
 
+      # A verify pass runs both analyzer gates on the same files. The second
+      # gate must reuse the first build's output only while every build input
+      # is unchanged, and must rebuild after any edit, threshold swap, or
+      # expired/corrupt cache entry.
+      - name: Analyzer build output is reused only when inputs are unchanged
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-AnalyzerBuildReuse.ps1
+
       # Both directions again. Overwriting extensions.yml unconditionally
       # disables any registered Spec Kit extension silently, and refusing to
       # write it at all means the pipeline chaining never installs.
