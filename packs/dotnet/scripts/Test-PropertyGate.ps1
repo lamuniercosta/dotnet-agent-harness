@@ -11,7 +11,8 @@
 # It reuses the package versions from fixtures/BadCode and drives the real gate
 # through HARNESS_REPO_ROOT, so no install is needed. The cases cover the shared
 # build, the fallback on a build failure, no tagged tests, a failing property
-# test, a stale-build check, and printed order/output separation.
+# test, a stale-build check, -NoBuild on a fresh and on a missing build, and
+# printed order/output separation.
 #
 # Exits 0 when every case holds, 1 when any case fails.
 #
@@ -390,6 +391,40 @@ try {
     Assert-That 'stale check: changing a test to fail makes the gate exit 1 without building first' `
         ($run.Exit -eq 1 -and $run.Output -match 'FAILED in Alpha\.Tests\.csproj') `
         "exit $($run.Exit): $($run.Output)"
+
+    # ── -NoBuild: /verify builds first, so the gate must not build again ─────
+    # On a fresh build the switch must give the same verdict and count as a
+    # normal run. With the bin folders gone it must fail, never read as a pass
+    # or a skip: a missing binary is not a result.
+    Reset-Fixture
+    Set-SolutionSubset -Names @('Alpha.Tests', 'Beta.Tests', 'Gamma.NoTests')
+    & dotnet build (Join-Path $script:repo 'Fixture.sln') *> $null
+    if ($LASTEXITCODE -ne 0) { throw "-NoBuild prebuild failed with exit $LASTEXITCODE" }
+    $noBuildRun = Invoke-Gate -Repo $script:repo -GateArguments @('-NoBuild')
+    $buildRun = Invoke-Gate -Repo $script:repo
+    $noBuildCount = [regex]::Match($noBuildRun.Output, 'passed \((\d+) test\(s\) executed').Groups[1].Value
+    $buildCount = [regex]::Match($buildRun.Output, 'passed \((\d+) test\(s\) executed').Groups[1].Value
+    Assert-That '-NoBuild on a fresh build gives the same verdict and count as a normal run' `
+        ($noBuildRun.Exit -eq 0 -and $noBuildRun.Exit -eq $buildRun.Exit -and $noBuildCount -eq '5' -and $buildCount -eq '5') `
+        "-NoBuild exit $($noBuildRun.Exit), count '$noBuildCount'; normal exit $($buildRun.Exit), count '$buildCount'"
+
+    foreach ($name in @('Alpha.Tests', 'Beta.Tests', 'Gamma.NoTests')) {
+        Remove-Item -LiteralPath (Join-Path $script:repo "projects/$name/bin") -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $noBin = Invoke-Gate -Repo $script:repo -GateArguments @('-NoBuild')
+    Assert-That '-NoBuild with the bin folders deleted exits 1, not 0 or 2' `
+        ($noBin.Exit -eq 1) `
+        "exit $($noBin.Exit): $($noBin.Output)"
+
+    Reset-Fixture
+    Set-SolutionSubset -Names @('Alpha.Tests')
+    & dotnet build (Join-Path $script:repo 'Fixture.sln') *> $null
+    if ($LASTEXITCODE -ne 0) { throw "-NoBuild single-project prebuild failed with exit $LASTEXITCODE" }
+    Remove-Item -LiteralPath (Join-Path $script:repo 'projects/Alpha.Tests/bin') -Recurse -Force -ErrorAction SilentlyContinue
+    $singleNoBin = Invoke-Gate -Repo $script:repo -GateArguments @('-NoBuild')
+    Assert-That '-NoBuild on one project with no bin folder exits 1, not 0 or 2' `
+        ($singleNoBin.Exit -eq 1) `
+        "exit $($singleNoBin.Exit): $($singleNoBin.Output)"
 
     # ── Printed order is target order, and outputs are not mixed ─────────────
     Reset-Fixture
