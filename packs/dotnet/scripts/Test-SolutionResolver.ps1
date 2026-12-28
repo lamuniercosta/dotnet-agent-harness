@@ -300,6 +300,28 @@ try {
     if (Test-Path variable:script:HarnessConfigCache) { Remove-Variable -Scope script -Name HarnessConfigCache }
     Assert-Null 'a nested .claude/worktrees solution is not discovered' `
         (Resolve-Solution -RepoRoot $repo)
+
+    Write-Host 'Target path boundary matching:'
+    $targetRepo = New-TempRepo
+    Assert-Equal 'exact relative target matches' $true (Test-TargetsFile -IssuePath 'src/Foo.cs' -TargetFiles @('src/Foo.cs') -RepoRoot $targetRepo)
+    Assert-Equal 'path with separator boundary matches suffix target' $true (Test-TargetsFile -IssuePath 'src/Foo.cs' -TargetFiles @('Foo.cs') -RepoRoot $targetRepo)
+    Assert-Equal 'path without separator boundary does not match suffix target' $false (Test-TargetsFile -IssuePath 'src/BarFoo.cs' -TargetFiles @('Foo.cs') -RepoRoot $targetRepo)
+
+    Write-Host 'Resolve-BaseRef remote handling:'
+    $gitRepo = New-TempRepo
+    git -C $gitRepo init --quiet --initial-branch=main | Out-Null
+    git -C $gitRepo config user.email 'test@example.invalid' | Out-Null
+    git -C $gitRepo config user.name 'Test' | Out-Null
+    Set-Content -LiteralPath (Join-Path $gitRepo 'a.txt') -Value 'a'
+    git -C $gitRepo add a.txt | Out-Null
+    git -C $gitRepo commit --quiet -m 'init' | Out-Null
+    $headSha = (git -C $gitRepo rev-parse HEAD).Trim()
+    git -C $gitRepo update-ref refs/remotes/origin/main $headSha | Out-Null
+    git -C $gitRepo symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main | Out-Null
+    git -C $gitRepo update-ref refs/remotes/upstream/develop $headSha | Out-Null
+    git -C $gitRepo symbolic-ref refs/remotes/upstream/HEAD refs/remotes/upstream/develop | Out-Null
+    Assert-Equal 'default remote resolves origin/HEAD' 'origin/main' (Resolve-BaseRef -RepoRoot $gitRepo -Explicit '')
+    Assert-Equal 'explicit remote resolves upstream/HEAD' 'upstream/develop' (Resolve-BaseRef -RepoRoot $gitRepo -Explicit '' -Remote 'upstream')
 }
 finally {
     foreach ($r in $repos) {

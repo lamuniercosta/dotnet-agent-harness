@@ -170,7 +170,7 @@ $branch = if ($resolvedId) { "$Type/$resolvedId-$slug" } else { "$Type/$slug" }
 # --- resolve the base branch ------------------------------------------------
 if (-not $BaseBranch) {
     # Resolve-BaseRef returns e.g. 'origin/main'; strip the remote for git switch.
-    $BaseBranch = (Resolve-BaseRef -RepoRoot $repoRoot -Explicit '') -replace "^$([regex]::Escape($Remote))/", ''
+    $BaseBranch = (Resolve-BaseRef -RepoRoot $repoRoot -Explicit '' -Remote $Remote) -replace "^$([regex]::Escape($Remote))/", ''
     if ($BaseBranch -eq 'HEAD') {
         throw 'Could not determine the base branch. Pass -BaseBranch explicitly.'
     }

@@ -46,8 +46,9 @@ function Assert-True {
         Write-Host "  ok    $Name"
         return
     }
-    Write-Host "  FAIL  $Name${Detail:+( $Detail )}" -ForegroundColor Red
-    $script:failures.Add("$Name${Detail:+( $Detail )}")
+    $suffix = if ($Detail) { " ($Detail)" } else { '' }
+    Write-Host "  FAIL  $Name$suffix" -ForegroundColor Red
+    $script:failures.Add("$Name$suffix")
 }
 
 function Assert-SetContains {

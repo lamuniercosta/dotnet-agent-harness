@@ -410,14 +410,15 @@ function Resolve-BaseRef {
     #>
     param(
         [string]$RepoRoot,
-        [string]$Explicit
+        [string]$Explicit,
+        [string]$Remote = 'origin'
     )
 
     if ($Explicit) {
         return $Explicit
     }
 
-    $head = git -C $RepoRoot symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>$null
+    $head = git -C $RepoRoot symbolic-ref --quiet --short "refs/remotes/$Remote/HEAD" 2>$null
     if ($head) {
         return $head.Trim()
     }
@@ -499,7 +500,7 @@ function Test-TargetsFile {
 
     foreach ($target in $TargetFiles) {
         $normalizedTarget = $target.Replace('\', '/')
-        if ($relativeIssue -eq $normalizedTarget -or $relativeIssue.EndsWith($normalizedTarget)) {
+        if ($relativeIssue -eq $normalizedTarget -or $relativeIssue.EndsWith("/$normalizedTarget")) {
             return $true
         }
     }
@@ -975,7 +976,7 @@ function Invoke-AnalyzerBuild {
                         } |
                         Where-Object { $_.Rel -notmatch '(^|/)(bin|obj|node_modules)(/|$)' } |
                         Where-Object { -not (Test-HarnessExcludedPath -Path $_.Full -RepoRoot $repoFull) } |
-                        Where-Object { $_.Rel -eq $normalized -or $_.Rel.EndsWith($normalized) } |
+                        Where-Object { $_.Rel -eq $normalized -or $_.Rel.EndsWith("/$normalized") } |
                         ForEach-Object { $_.Full }
                 )
                 if ($foundFiles.Count -eq 1) { return [System.IO.Path]::GetFullPath($foundFiles[0]) }

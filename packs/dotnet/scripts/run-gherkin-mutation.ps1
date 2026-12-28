@@ -100,7 +100,8 @@ try {
     # conclude anything: say so and exit 1 rather than reporting a pass it did
     # not earn.
     foreach ($s in $scenarios) {
-        $baseline = dotnet test $acceptanceProject --no-build --verbosity quiet --filter "DisplayName~$($s.Name)" 2>&1 | ForEach-Object { $_.ToString() }
+        $filter = "DisplayName~$(ConvertTo-VsTestFilterValue -Value $s.Name)"
+        $baseline = dotnet test $acceptanceProject --no-build --verbosity quiet --filter $filter 2>&1 | ForEach-Object { $_.ToString() }
         $noMatch = @($baseline | Where-Object { $_ -match 'No test matches the given testcase filter' })
         if ($LASTEXITCODE -ne 0 -or $noMatch.Count -gt 0) {
             Write-Host "Gherkin mutation: GATE COULD NOT RUN - baseline for scenario '$($s.Name)' did not pass unmutated."
@@ -136,7 +137,8 @@ try {
                 exit 1
             }
 
-            dotnet test $acceptanceProject --no-build --verbosity quiet --filter "DisplayName~$($s.Name)" 2>&1 | Out-Null
+            $filter = "DisplayName~$(ConvertTo-VsTestFilterValue -Value $s.Name)"
+            dotnet test $acceptanceProject --no-build --verbosity quiet --filter $filter 2>&1 | Out-Null
             if ($LASTEXITCODE -eq 0) {
                 $survivors += [PSCustomObject]@{
                     Feature  = $relativeFeature

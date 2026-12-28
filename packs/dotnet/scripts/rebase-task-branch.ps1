@@ -34,7 +34,7 @@ BaseBranch defaults to the remote's default branch.
 $repoRoot = Get-RepoRoot
 
 if (-not $BaseBranch) {
-    $BaseBranch = (Resolve-BaseRef -RepoRoot $repoRoot -Explicit '') -replace "^$([regex]::Escape($Remote))/", ''
+    $BaseBranch = (Resolve-BaseRef -RepoRoot $repoRoot -Explicit '' -Remote $Remote) -replace "^$([regex]::Escape($Remote))/", ''
     if ($BaseBranch -eq 'HEAD') {
         throw 'Could not determine the base branch. Pass -BaseBranch explicitly.'
     }

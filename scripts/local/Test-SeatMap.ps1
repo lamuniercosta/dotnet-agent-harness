@@ -121,6 +121,15 @@ Test-NegativeFixture -Name "invalid evidence" -Mutator { param($m) $m.seats[0].r
 # 16. Missing model
 Test-NegativeFixture -Name "missing model" -Mutator { param($m) $m.seats[0].rungs[0].psobject.properties.remove('model') } -ExpectedErrorSubstring "missing model"
 
+# 17. Non-integer string tier ('urgent')
+Test-NegativeFixture -Name "non-integer string tier" -Mutator { param($m) $m.seats[0].rungs[0].tier = 'urgent' } -ExpectedErrorSubstring "has invalid tier 'urgent'"
+
+# 18. Decimal string tier ('2.5')
+Test-NegativeFixture -Name "decimal string tier" -Mutator { param($m) $m.seats[0].rungs[0].tier = '2.5' } -ExpectedErrorSubstring "has invalid tier '2.5'"
+
+# 19. Non-integer numeric tier (2.5)
+Test-NegativeFixture -Name "non-integer numeric tier" -Mutator { param($m) $m.seats[0].rungs[0].tier = 2.5 } -ExpectedErrorSubstring "has invalid tier '2.5'"
+
 # --- Positive Fixtures: what the map is allowed to do ---
 function Test-PositiveFixture {
     param(
@@ -147,6 +156,25 @@ Test-PositiveFixture -Name "extra rung reusing a pool before floor" -Mutator {
     $extra.name = 'fourth'
     $extra.psobject.properties.remove('role')
     $s.rungs = @($s.rungs[0..($s.rungs.Count - 2)]) + @($extra) + @($s.rungs[-1])
+}
+
+# P2. pi host is accepted
+Test-PositiveFixture -Name "pi host allowed" -Mutator {
+    param($m)
+    $m.seats[0].rungs[0].host = 'pi'
+}
+
+# P3. muse host is accepted
+Test-PositiveFixture -Name "muse host allowed" -Mutator {
+    param($m)
+    $m.seats[0].rungs[0].host = 'muse'
+}
+
+# P4. Empty and null tier retain current optional handling
+Test-PositiveFixture -Name "null and empty tier allowed" -Mutator {
+    param($m)
+    $m.seats[0].rungs[0].tier = $null
+    $m.seats[0].rungs[1].tier = ''
 }
 
 # --- Warning Fixtures: tierPolicy must warn, and must not fail ---
@@ -201,5 +229,5 @@ if (Test-JsonProperty -Object $seatMap.invariants -Name 'tierPolicy') {
     Write-Host "Test-SeatMap: 5 warning fixtures verified (advisory, non-fatal)." -ForegroundColor Green
 }
 
-Write-Host "Test-SeatMap: All checks PASSED ($($seatMap.seats.Count) seats, schema valid, invariants held, 16 negative and 1 positive fixture verified)." -ForegroundColor Green
+Write-Host "Test-SeatMap: All checks PASSED ($($seatMap.seats.Count) seats, schema valid, invariants held, 19 negative and 4 positive fixtures verified)." -ForegroundColor Green
 exit 0

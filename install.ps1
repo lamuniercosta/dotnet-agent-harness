@@ -668,7 +668,7 @@ function Test-ExactLegacyClaudeAgent {
     $bytes = [Text.Encoding]::UTF8.GetBytes($normalized)
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        $actual = [Convert]::ToHexString($sha.ComputeHash($bytes)).ToLowerInvariant()
+        $actual = -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
     }
     finally { $sha.Dispose() }
     return $actual -eq $legacyHashes[$Name]
@@ -869,6 +869,7 @@ if ($Platform -in @('cursor', 'both', 'all')) {
     }
     else {
         if ($PSCmdlet.ShouldProcess($cursorMcp, 'install MCP config')) {
+            New-Item -ItemType Directory -Force -Path (Split-Path $cursorMcp -Parent) | Out-Null
             Copy-Item (Join-Path $harnessRoot 'adapters/cursor/mcp.json') $cursorMcp -Force
         }
         Add-Result '.cursor/mcp.json' 'ADDED' 'microsoft-learn + context7'

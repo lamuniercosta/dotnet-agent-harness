@@ -141,6 +141,13 @@ $twoThens = Get-MutatedLines -Lines @(
 Assert-Equal 'second Then untouched' '    Then second expectation' $twoThens[1]
 
 Write-Host ''
+Write-Host 'VSTest filter value escaping:'
+Assert-Equal 'plain scenario name unchanged' 'At the threshold' (ConvertTo-VsTestFilterValue -Value 'At the threshold')
+Assert-Equal 'slash is not escaped' 'a/b' (ConvertTo-VsTestFilterValue -Value 'a/b')
+Assert-Equal 'all VSTest metacharacters escaped' 'a\\b\(c\)d\&e\|f\=g\!h\~i' (ConvertTo-VsTestFilterValue -Value 'a\b(c)d&e|f=g!h~i')
+Assert-Equal 'realistic scenario name with parens and &' 'Apply discount \(10%\) \& tax' (ConvertTo-VsTestFilterValue -Value 'Apply discount (10%) & tax')
+
+Write-Host ''
 if ($failures -gt 0) {
     Write-Host "$failures of $checks checks FAILED." -ForegroundColor Red
     exit 1
