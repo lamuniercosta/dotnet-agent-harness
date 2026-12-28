@@ -239,6 +239,10 @@ The harness installs `.codex/hooks.json` with four protections:
 - `format-on-edit.ps1` applies whitespace formatting to edited C# files (style fixes stay with the `dotnet format --verify-no-changes` gate); and
 - `gate-nudge.ps1` reminds the agent that analyzer gates remain pending.
 
+Claude Code only: `quick-allow.sh` is sourced in front of the `guard`,
+`format-on-edit` and `gate-nudge` commands there and answers plainly harmless
+payloads in the shell, without starting PowerShell. Codex does not use it.
+
 Project-local hooks run only after the project is trusted **and each exact hook
 definition has been reviewed and trusted**. Open `/hooks` when Codex reports
 unreviewed hooks. A changed hook is skipped until its new definition is reviewed,

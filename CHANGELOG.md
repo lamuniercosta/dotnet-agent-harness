@@ -48,6 +48,7 @@ means a consuming repo's gates may start failing on code that previously passed.
 
 ### Changed
 
+- **Claude hook commands answer plainly harmless calls without starting PowerShell.** The `guard`, `format-on-edit` and `gate-nudge` commands in `adapters/claude/settings.json` first source the new `hooks/quick-allow.sh` in the shell Claude Code has already opened. It can only allow a call, and only when bash 4+ runs it, the installed `.ps1` matches a stored SHA-256 and the payload has one plain shape; everything else goes to the same PowerShell hook. Changing one of the three hooks means updating its hashes there. `install.ps1` replaces the old commands on upgrade, so no hook runs twice. `hooks/Test-QuickAllow.ps1` covers it.
 - **`format-on-edit.ps1` now runs `dotnet format whitespace` on the project folder instead of the whole project.** The project is only loaded for files with `#if` or when a global config is used. It fixes whitespace only; style fixes stay with `dotnet format --verify-no-changes` in `/verify` phase 8 and CI.
 - **The Roslyn and complexity gates reuse one analyzer build when the tree has not changed.** `Invoke-AnalyzerBuild` in `_gate-common.ps1` caches the last successful build's output in the worktree's git directory and reuses it on the next gate run. Any difference in the tree forces a rebuild, as does an entry older than 60 minutes. Set `HARNESS_ANALYZER_REUSE=0` to switch reuse off. `Test-AnalyzerBuildReuse.ps1` covers the contract and is registered in CI.
 

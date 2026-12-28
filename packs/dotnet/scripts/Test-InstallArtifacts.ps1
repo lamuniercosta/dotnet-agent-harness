@@ -62,6 +62,27 @@ function New-TargetRepo {
     return $repo
 }
 
+function Get-SettingsHookCommands {
+    param([string]$Path)
+    $list = [System.Collections.Generic.List[string]]::new()
+    if (-not (Test-Path -LiteralPath $Path)) { return $list }
+    $doc = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    $walk = {
+        param($Node)
+        if ($null -eq $Node -or $Node -is [string]) { return }
+        if ($Node -is [System.Collections.IEnumerable]) {
+            foreach ($item in $Node) { & $walk $item }
+            return
+        }
+        foreach ($prop in $Node.PSObject.Properties) {
+            if ($prop.Name -eq 'command' -and $prop.Value -is [string]) { $list.Add([string]$prop.Value) }
+            elseif ($prop.Value -isnot [string]) { & $walk $prop.Value }
+        }
+    }
+    & $walk $doc
+    return $list
+}
+
 function Invoke-Install {
     param([string]$Repo, [string]$Platform)
     if ($Platform) {
@@ -463,6 +484,74 @@ try {
         (($claudeSettings -match '"matcher":\s*"Read"') -and
          ($claudeSettings -match 'ClaudePreTool')) `
         'Claude PreToolUse/Read hook must carry the ClaudePreTool output contract'
+
+    # ── Claude quick-allow wiring: fresh, upgrade, user-edited ───────────────
+    # quick-allow.sh is sourced in front of the guard/format-on-edit/gate-nudge
+    # pwsh commands. An upgraded repo that kept its pre-quick-allow commands
+    # AND gained the new ones would run every hook twice, so install.ps1 treats
+    # the three exact old commands as harness-owned when merging.
+    $quickPrefix = 'command . "$CLAUDE_PROJECT_DIR/scripts/hooks/quick-allow.sh"; '
+    $newHookCommands = @{}
+    $legacyHookCommands = @{}
+    foreach ($h in @('guard', 'format-on-edit', 'gate-nudge')) {
+        $newHookCommands[$h] = "HOOK=$h; ${quickPrefix}pwsh -NoProfile -ExecutionPolicy Bypass -File `"`$CLAUDE_PROJECT_DIR/scripts/hooks/$h.ps1`""
+        $legacyHookCommands[$h] = "pwsh -NoProfile -ExecutionPolicy Bypass -File `"`$CLAUDE_PROJECT_DIR/scripts/hooks/$h.ps1`""
+    }
+
+    $freshCommands = @(Get-SettingsHookCommands (Join-Path $repo '.claude/settings.json'))
+    foreach ($h in @('guard', 'format-on-edit', 'gate-nudge')) {
+        Assert-That "fresh install wires the quick-allow command for $h exactly once" `
+            (@($freshCommands | Where-Object { $_ -ceq $newHookCommands[$h] }).Count -eq 1) `
+            "expected exactly one new $h command in the fresh .claude/settings.json"
+    }
+    $installedQuickAllow = Join-Path $repo 'scripts/hooks/quick-allow.sh'
+    Assert-That 'fresh install ships scripts/hooks/quick-allow.sh with LF endings' `
+        ((Test-Path -LiteralPath $installedQuickAllow) -and
+         (([System.IO.File]::ReadAllBytes($installedQuickAllow) -contains 13) -eq $false)) `
+        'the sourced .sh must arrive, and CRLF breaks its parse in dash/bash'
+
+    $seedSettings = {
+        param([string]$SeedRepo, [string]$GuardCommand)
+        $claudeDir = Join-Path $SeedRepo '.claude'
+        New-Item -ItemType Directory -Force -Path $claudeDir | Out-Null
+        $seed = [ordered]@{
+            hooks = [ordered]@{
+                PreToolUse = @(
+                    [ordered]@{ matcher = 'Bash|Edit|Write|MultiEdit'; hooks = @([ordered]@{ type = 'command'; command = $GuardCommand }) }
+                )
+                PostToolUse = @(
+                    [ordered]@{ matcher = 'Edit|Write|MultiEdit'; hooks = @(
+                        [ordered]@{ type = 'command'; command = $legacyHookCommands['format-on-edit'] },
+                        [ordered]@{ type = 'command'; command = $legacyHookCommands['gate-nudge'] }
+                    ) }
+                )
+            }
+        }
+        [System.IO.File]::WriteAllText((Join-Path $claudeDir 'settings.json'), ($seed | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+    }
+
+    $upgradeRepo = New-TargetRepo
+    $repos += $upgradeRepo
+    & $seedSettings $upgradeRepo $legacyHookCommands['guard']
+    Invoke-Install -Repo $upgradeRepo -Platform claude | Out-Null
+    $upgradeCommands = @(Get-SettingsHookCommands (Join-Path $upgradeRepo '.claude/settings.json'))
+    foreach ($h in @('guard', 'format-on-edit', 'gate-nudge')) {
+        Assert-That "upgrade from the old $h command ends with the new command exactly once and the old one gone" `
+            ((@($upgradeCommands | Where-Object { $_ -ceq $newHookCommands[$h] }).Count -eq 1) -and
+             (@($upgradeCommands | Where-Object { $_ -ceq $legacyHookCommands[$h] }).Count -eq 0)) `
+            "old=$($legacyHookCommands[$h]); merged commands: $($upgradeCommands -join ' | ')"
+    }
+
+    $editedGuardCommand = 'pwsh -NoProfile -ExecutionPolicy Bypass -File "$CLAUDE_PROJECT_DIR/scripts/hooks/guard.ps1" -OutputContract Cursor'
+    $userRepo = New-TargetRepo
+    $repos += $userRepo
+    & $seedSettings $userRepo $editedGuardCommand
+    Invoke-Install -Repo $userRepo -Platform claude | Out-Null
+    $userCommands = @(Get-SettingsHookCommands (Join-Path $userRepo '.claude/settings.json'))
+    Assert-That "a user's own edited guard command is kept, alongside the new harness command" `
+        ((@($userCommands | Where-Object { $_ -ceq $editedGuardCommand }).Count -eq 1) -and
+         (@($userCommands | Where-Object { $_ -ceq $newHookCommands['guard'] }).Count -eq 1)) `
+        "edited command must survive the merge untouched; merged commands: $($userCommands -join ' | ')"
 
     # ── Codex skills: generated from the canonical tree ─────────────────────
     $sourceSkillNames = @(Get-ChildItem -LiteralPath $skillsSource -Directory | ForEach-Object { $_.Name })

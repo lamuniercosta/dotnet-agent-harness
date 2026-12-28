@@ -51,7 +51,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File \"$CLAUDE_PROJECT_DIR/scripts/hooks/guard.ps1\""
+            "command": "HOOK=guard; command . \"$CLAUDE_PROJECT_DIR/scripts/hooks/quick-allow.sh\"; pwsh -NoProfile -ExecutionPolicy Bypass -File \"$CLAUDE_PROJECT_DIR/scripts/hooks/guard.ps1\""
           }
         ]
       }
@@ -62,11 +62,11 @@
         "hooks": [
           {
             "type": "command",
-            "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File \"$CLAUDE_PROJECT_DIR/scripts/hooks/format-on-edit.ps1\""
+            "command": "HOOK=format-on-edit; command . \"$CLAUDE_PROJECT_DIR/scripts/hooks/quick-allow.sh\"; pwsh -NoProfile -ExecutionPolicy Bypass -File \"$CLAUDE_PROJECT_DIR/scripts/hooks/format-on-edit.ps1\""
           },
           {
             "type": "command",
-            "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File \"$CLAUDE_PROJECT_DIR/scripts/hooks/gate-nudge.ps1\""
+            "command": "HOOK=gate-nudge; command . \"$CLAUDE_PROJECT_DIR/scripts/hooks/quick-allow.sh\"; pwsh -NoProfile -ExecutionPolicy Bypass -File \"$CLAUDE_PROJECT_DIR/scripts/hooks/gate-nudge.ps1\""
           }
         ]
       }
