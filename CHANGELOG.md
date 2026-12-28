@@ -10,6 +10,10 @@ means a consuming repo's gates may start failing on code that previously passed.
 
 ## [Unreleased]
 
+### Changed
+
+- **The `self-tests` CI job is split into six jobs that run at the same time.** Every step moved unchanged, and each job keeps the Ubuntu and Windows matrix, so the workflow takes about as long as its slowest group instead of the sum of all of them. If you require status checks by name, add the five new `PowerShell self-tests - ...` jobs.
+
 ### Fixed
 
 - **`install.ps1` works on PowerShell 7.0 and creates `.cursor/` before copying `.cursor/mcp.json`.** `Test-ExactLegacyClaudeAgent` converts SHA-256 bytes with `ToString('x2')` instead of `[Convert]::ToHexString`, which was added in .NET 5 (PowerShell 7.1+). Under `-Confirm`, declining the cursor hooks prompt no longer aborts the install when accepting the MCP config copy, because `.cursor/` is created inside the MCP `ShouldProcess` block.
