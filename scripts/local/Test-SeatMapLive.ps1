@@ -230,6 +230,7 @@ if ($Dev240WinPsOnly) {
         $dev240Roots.Add($tempRoot)
         New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
         $tempTarget = Join-Path $tempRoot 'seat-map.json'
+        New-Item -ItemType Directory -Path $tempTarget -Force | Out-Null
         $tempTargetLiteral = $tempTarget.Replace("'", "''")
         $tempRootLiteral = $tempRoot.Replace("'", "''")
         $tempScript = Join-Path $tempRoot 'dev240-winps-temp.ps1'
@@ -238,40 +239,22 @@ if ($Dev240WinPsOnly) {
             "Set-StrictMode -Version Latest"
             "`$ErrorActionPreference = 'Stop'"
             ". '$helperLiteral'"
-            "function Save-SeatMapFile {"
+            # Shadow Test-Path only for the target directory so the real Save-SeatMapFile
+            # takes the File.Move branch (which fails on the directory) and sees the target
+            # as missing in finally.
+            "function Test-Path {"
+            "    [CmdletBinding(DefaultParameterSetName = 'Path')]"
             "    param("
-            "        [Parameter(Mandatory = `$true)][string]`$Path,"
-            "        [Parameter(Mandatory = `$true)][string]`$Content"
+            "        [Parameter(ParameterSetName = 'Path', Position = 0)][string[]]`$Path,"
+            "        [Parameter(ParameterSetName = 'LiteralPath')][string[]]`$LiteralPath"
             "    )"
-            "    `$dir = [System.IO.Path]::GetDirectoryName(`$Path)"
-            "    if (-not [string]::IsNullOrWhiteSpace(`$dir) -and -not (Test-Path -LiteralPath `$dir)) {"
-            "        New-Item -ItemType Directory -Path `$dir -Force | Out-Null"
+            "    if (`$PSBoundParameters.ContainsKey('LiteralPath') -and @(`$LiteralPath).Count -eq 1 -and [string]`$LiteralPath[0] -eq '$tempTargetLiteral') {"
+            "        return `$false"
             "    }"
-            "    `$temp = `$Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'"
-            "    `$utf8 = [System.Text.UTF8Encoding]::new(`$false)"
-            "    `$replaced = `$false"
-            "    try {"
-            "        [System.IO.File]::WriteAllText(`$temp, `$Content, `$utf8)"
-            "        if (Test-Path -LiteralPath `$Path) {"
-            "            [System.IO.File]::Replace(`$temp, `$Path, [NullString]::Value)"
-            "        }"
-            "        else {"
-            "            throw [System.IO.IOException]::new('DEV-240 injected first-create move failure')"
-            "        }"
-            "        `$replaced = `$true"
+            "    if (`$PSBoundParameters.ContainsKey('Path') -and @(`$Path).Count -eq 1 -and [string]`$Path[0] -eq '$tempTargetLiteral') {"
+            "        return `$false"
             "    }"
-            "    finally {"
-            "        if (`$replaced) {"
-            "            if (Test-Path -LiteralPath `$temp) {"
-            "                Remove-Item -LiteralPath `$temp -Force -ErrorAction SilentlyContinue"
-            "            }"
-            "        }"
-            "        else {"
-            "            if ((Test-Path -LiteralPath `$Path) -and (Test-Path -LiteralPath `$temp)) {"
-            "                Remove-Item -LiteralPath `$temp -Force -ErrorAction SilentlyContinue"
-            "            }"
-            "        }"
-            "    }"
+            "    return Microsoft.PowerShell.Management\Test-Path @PSBoundParameters"
             "}"
             "try {"
             "    Save-SeatMapFile -Path '$tempTargetLiteral' -Content '{`"ok`":1}'"
@@ -1382,11 +1365,15 @@ if ($RolePromptOnly) {
         }
         $b3Res = Invoke-IsolatedPwsh -HomeDir $rolePromptIsoHome -File $syncScript -ArgumentList @('-SyncRoles', '-RolesDir', $rolesDirB3, '-SeatMapPath', $rolePromptLivePath)
         # B3 decoupled: MD scrub should happen even when role.json chain missing; either scrub succeeds or fatal. Here MD should be scrubbed (no stale) and exit 1 due to missing chain syncMiss.
-        $b3AgentsAfter = Get-Content -LiteralPath (Join-Path $rolesDirB3 $mapB3.seats[0].roleId 'AGENTS.md') -Raw
-        $b3ClaudeAfter = Get-Content -LiteralPath (Join-Path $rolesDirB3 $mapB3.seats[0].roleId 'CLAUDE.md') -Raw
-        Assert-True 'B3 malformed roleJson stale MD: exit 1' ($b3Res.ExitCode -eq 1) '1' ("exit=$($b3Res.ExitCode)`n$($b3Res.StdOut)`n$($b3Res.StdErr)")
-        Assert-True 'B3 malformed roleJson stale MD: AGENTS.md scrubbed' (-not $b3AgentsAfter.Contains('Halt and report')) 'no stale' 'has stale'
-        Assert-True 'B3 malformed roleJson stale MD: CLAUDE.md scrubbed' (-not $b3ClaudeAfter.Contains('Halt and report')) 'no stale' 'has stale'
+        $b3Anvil = $mapB3.seats | Where-Object { $_.id -eq 'anvil' } | Select-Object -First 1
+        Assert-True "B3 malformed roleJson stale MD: fixture has seat 'anvil'" ($null -ne $b3Anvil) 'anvil' '<missing>'
+        if ($null -ne $b3Anvil) {
+            $b3AgentsAfter = Get-Content -LiteralPath (Join-Path $rolesDirB3 $b3Anvil.roleId 'AGENTS.md') -Raw
+            $b3ClaudeAfter = Get-Content -LiteralPath (Join-Path $rolesDirB3 $b3Anvil.roleId 'CLAUDE.md') -Raw
+            Assert-True 'B3 malformed roleJson stale MD: exit 1' ($b3Res.ExitCode -eq 1) '1' ("exit=$($b3Res.ExitCode)`n$($b3Res.StdOut)`n$($b3Res.StdErr)")
+            Assert-True 'B3 malformed roleJson stale MD: AGENTS.md scrubbed' (-not $b3AgentsAfter.Contains('Halt and report')) 'no stale' 'has stale'
+            Assert-True 'B3 malformed roleJson stale MD: CLAUDE.md scrubbed' (-not $b3ClaudeAfter.Contains('Halt and report')) 'no stale' 'has stale'
+        }
 
         # B6: fatal scrub restore - malformed JSON forces exception and restore
         $rolesDirB6 = Join-Path $rolePromptIsoHome 'rolesB6'

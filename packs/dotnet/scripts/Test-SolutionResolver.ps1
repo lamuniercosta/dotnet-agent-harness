@@ -301,6 +301,36 @@ try {
     Assert-Null 'a nested .claude/worktrees solution is not discovered' `
         (Resolve-Solution -RepoRoot $repo)
 
+    Write-Host 'Build target fallback depth:'
+    $repo = New-TempRepo
+    $deepDir = Join-Path $repo 'src/tools/nested'
+    New-Item -ItemType Directory -Path $deepDir -Force | Out-Null
+    $deepProject = Join-Path $deepDir 'Deep.csproj'
+    Set-Content -LiteralPath $deepProject -Value '<Project />'
+    if (Test-Path variable:script:HarnessConfigCache) { Remove-Variable -Scope script -Name HarnessConfigCache }
+    Assert-Equal 'Resolve-BuildTarget falls back below depth 2 when no shallow project exists' `
+        $deepProject (Resolve-BuildTarget -RepoRoot $repo)
+
+    $repo = New-TempRepo
+    New-Item -ItemType Directory -Path (Join-Path $repo 'src') -Force | Out-Null
+    $shallowProject = Join-Path $repo 'src/Shallow.csproj'
+    Set-Content -LiteralPath $shallowProject -Value '<Project />'
+    $deeperDir = Join-Path $repo 'src/deep/nested'
+    New-Item -ItemType Directory -Path $deeperDir -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $deeperDir 'Deeper.csproj') -Value '<Project />'
+    if (Test-Path variable:script:HarnessConfigCache) { Remove-Variable -Scope script -Name HarnessConfigCache }
+    Assert-Equal 'Resolve-BuildTarget keeps the shallow project when one resolves' `
+        $shallowProject (Resolve-BuildTarget -RepoRoot $repo)
+
+    $repo = New-TempRepo
+    $excludedDeepDir = Join-Path $repo 'src/obj/deep'
+    New-Item -ItemType Directory -Path $excludedDeepDir -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $excludedDeepDir 'Hidden.csproj') -Value '<Project />'
+    if (Test-Path variable:script:HarnessConfigCache) { Remove-Variable -Scope script -Name HarnessConfigCache }
+    Assert-Throws 'Resolve-BuildTarget deep fallback still excludes obj' `
+        { Resolve-BuildTarget -RepoRoot $repo } `
+        'No .sln, .slnx, or .csproj found'
+
     Write-Host 'Target path boundary matching:'
     $targetRepo = New-TempRepo
     Assert-Equal 'exact relative target matches' $true (Test-TargetsFile -IssuePath 'src/Foo.cs' -TargetFiles @('src/Foo.cs') -RepoRoot $targetRepo)

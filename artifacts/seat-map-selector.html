@@ -271,17 +271,24 @@
 
     async function selectRung(seatId, rung) {
       toast(`Setting ${seatId} activeRung=${rung}…`);
-      const res = await fetch('/api/seats/set', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Seat-Map-Token': token
-        },
-        body: JSON.stringify({ seatId, rung, activeRung: rung })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        toast(data.error || 'swap failed', 'bad');
+      let res;
+      let data;
+      try {
+        res = await fetch('/api/seats/set', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Seat-Map-Token': token
+          },
+          body: JSON.stringify({ seatId, rung, activeRung: rung })
+        });
+        data = await res.json();
+      } catch (err) {
+        toast(String(err && err.message ? err.message : err), 'bad');
+        return;
+      }
+      if (!res.ok || !data || !data.success) {
+        toast((data && data.error) || 'swap failed', 'bad');
         return;
       }
       toast(`activeRung ${data.seat} → ${data.activeRung}`, 'ok');

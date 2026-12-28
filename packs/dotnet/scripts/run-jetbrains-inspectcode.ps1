@@ -60,7 +60,9 @@ EXAMPLES:
 
 function Get-IncludePatterns {
     param(
-        [string[]]$RepoRelativePaths
+        [string[]]$RepoRelativePaths,
+        [string]$RepoRoot,
+        [string]$SolutionDir
     )
 
     if ($RepoRelativePaths.Count -eq 0) {
@@ -69,8 +71,19 @@ function Get-IncludePatterns {
 
     return $RepoRelativePaths | ForEach-Object {
         $normalized = $_.Replace('\', '/')
-        $fileName = [System.IO.Path]::GetFileName($normalized)
-        "**/$fileName"
+        $fullPath = if ([System.IO.Path]::IsPathRooted($normalized)) {
+            $normalized
+        }
+        else {
+            Join-Path $RepoRoot $normalized
+        }
+        $relative = [System.IO.Path]::GetRelativePath($SolutionDir, $fullPath).Replace('\', '/')
+        if ($relative.StartsWith('../', [System.StringComparison]::Ordinal)) {
+            "**/$([System.IO.Path]::GetFileName($normalized))"
+        }
+        else {
+            $relative
+        }
     }
 }
 
@@ -173,7 +186,7 @@ try {
     }
 
     if (-not $All) {
-        $includePatterns = Get-IncludePatterns -RepoRelativePaths $targetFiles
+        $includePatterns = Get-IncludePatterns -RepoRelativePaths $targetFiles -RepoRoot $repoRoot -SolutionDir $solutionDir
         $includeValue = ($includePatterns -join ';')
         Write-Host "InspectCode: analyzing $($targetFiles.Count) file(s) (base $baseRef):"
         $targetFiles | ForEach-Object { Write-Host "  $_" }

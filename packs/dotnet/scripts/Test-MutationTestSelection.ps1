@@ -245,6 +245,49 @@ class StringHolders {
     $extensionFacts = Get-SelectorFileFacts -Text 'public static class Extensions { public static T AddCore(this IServiceCollection services) => default; }'
     Assert-SetContains -Name 'a classic extension method name is exported' -Set $extensionFacts.Exports -Value 'AddCore'
 
+    $extensionBlockFacts = Get-SelectorFileFacts -Text @'
+public static class Extensions
+{
+    extension(string value)
+    {
+        public int WordCount { get { return value.Split(' ').Length; } }
+        public void AddCore() { var brace = "}"; if (value != null) { } }
+    }
+
+    extension<T>(System.Collections.Generic.List<T> list)
+    {
+        public bool IsEmpty => list.Count == 0;
+    }
+}
+
+public sealed class Unrelated
+{
+    private void Foo() { }
+    // extension(string ignored) { public void NotReal() { } }
+    private const string Text = "extension(string x) { public void AlsoNotReal() { } }";
+}
+'@
+    Assert-SetContains -Name 'an extension block property is exported' -Set $extensionBlockFacts.Exports -Value 'WordCount'
+    Assert-SetContains -Name 'an extension block method is exported' -Set $extensionBlockFacts.Exports -Value 'AddCore'
+    Assert-SetContains -Name 'a second extension block member is exported' -Set $extensionBlockFacts.Exports -Value 'IsEmpty'
+    Assert-SetContains -Name 'an unrelated class method outside extension blocks is not exported' -Set $extensionBlockFacts.Exports -Value 'Foo' -Expected $false
+    Assert-SetContains -Name 'an unrelated class method does not leak its last letter' -Set $extensionBlockFacts.Exports -Value 'o' -Expected $false
+    Assert-SetContains -Name 'a member name in a comment is not exported' -Set $extensionBlockFacts.Exports -Value 'NotReal' -Expected $false
+    Assert-SetContains -Name 'a member name in a string is not exported' -Set $extensionBlockFacts.Exports -Value 'AlsoNotReal' -Expected $false
+
+    $unclosedExtensionFacts = Get-SelectorFileFacts -Text @'
+public static class Broken
+{
+    extension(string value)
+    {
+        public void Inside() { }
+
+public sealed class Outside
+{
+    private void Lost() { }
+'@
+    Assert-SetContains -Name 'an unclosed extension block falls back to harvesting the file' -Set $unclosedExtensionFacts.Exports -Value 'Lost'
+
     $nestedFacts = Get-SelectorFileFacts -Text 'class Outer { class Inner { } }'
     $innerDecl = @($nestedFacts.TypeDecls | Where-Object { $_.Name -eq 'Inner' })[0]
     Assert-True -Name 'a nested class is flagged nested' -Condition ($null -ne $innerDecl -and $innerDecl.Nested)

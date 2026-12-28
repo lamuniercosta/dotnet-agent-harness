@@ -105,7 +105,7 @@ $script:SelectorExtensionBlockRegex = [regex]::new(
     '\bextension\s*(?:<[^<>]*>)?\s*\(',
     $script:SelectorOptions)
 $script:SelectorExtensionMemberRegex = [regex]::new(
-    '(?m)^[ \t]*(?:\[[^\r\n]*\]\s*)*(?:public|internal|protected|private)\b[^\r\n;{}]*(?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*(?=\(|\{|=>)',
+    '(?m)^[ \t]*(?:\[[^\r\n]*\]\s*)*(?:public|internal|protected|private)\b[^\r\n;{}]*?(?<name>@?[A-Za-z_][A-Za-z0-9_]*)\s*(?=\(|\{|=>)',
     $script:SelectorOptions)
 $script:SelectorNamespaceRegex = [regex]::new(
     '\bnamespace\s+(?<name>[A-Za-z_][A-Za-z0-9_.]*)\s*(?<term>[;{])',
@@ -366,8 +366,36 @@ function Get-SelectorFileFacts {
         }
     }
 
+    $bracePairs = Get-SelectorBracePairs -Text $mask
+
     if ($mask.IndexOf('extension', [System.StringComparison]::Ordinal) -ge 0 -and $script:SelectorExtensionBlockRegex.IsMatch($mask)) {
-        foreach ($match in $script:SelectorExtensionMemberRegex.Matches($mask)) {
+        $blocks = [System.Collections.Generic.List[object]]::new()
+        $incomplete = $false
+        foreach ($match in $script:SelectorExtensionBlockRegex.Matches($mask)) {
+            $open = $mask.IndexOf('{', $match.Index + $match.Length)
+            if ($open -lt 0 -or -not $bracePairs.ContainsKey($open) -or $bracePairs[$open] -ge $mask.Length) {
+                $incomplete = $true
+                break
+            }
+            $blocks.Add([pscustomobject]@{ Start = $open; End = $bracePairs[$open] })
+        }
+
+        $memberMatches = [System.Collections.Generic.List[object]]::new()
+        if ($incomplete) {
+            foreach ($match in $script:SelectorExtensionMemberRegex.Matches($mask)) {
+                $memberMatches.Add($match)
+            }
+        }
+        else {
+            foreach ($block in $blocks) {
+                $slice = $mask.Substring($block.Start, $block.End - $block.Start + 1)
+                foreach ($match in $script:SelectorExtensionMemberRegex.Matches($slice)) {
+                    $memberMatches.Add($match)
+                }
+            }
+        }
+
+        foreach ($match in $memberMatches) {
             $name = $match.Groups['name'].Value
             if ($name.Length -gt 0 -and $name[0] -eq [char]'@') { $name = $name.Substring(1) }
             if ($name.Length -eq 0 -or $script:SelectorKeywords.Contains($name)) { continue }
@@ -375,8 +403,6 @@ function Get-SelectorFileFacts {
             [void]$exports.Add($name)
         }
     }
-
-    $bracePairs = Get-SelectorBracePairs -Text $mask
 
     $fileScopedNamespaces = [System.Collections.Generic.List[object]]::new()
     $blockNamespaces = [System.Collections.Generic.List[object]]::new()

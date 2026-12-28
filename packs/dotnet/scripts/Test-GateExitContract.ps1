@@ -138,6 +138,7 @@ function New-InspectCodeDotnetShim {
         'param([Parameter(ValueFromRemainingArguments = $true)][string[]]$CommandArgs)'
         ''
         "if (`$CommandArgs.Count -ge 2 -and `$CommandArgs[0] -eq 'tool' -and `$CommandArgs[1] -eq 'restore') { exit 0 }"
+        "if (`$env:HARNESS_INSPECTCODE_TEST_ARGS) { [System.IO.File]::WriteAllText(`$env:HARNESS_INSPECTCODE_TEST_ARGS, (`$CommandArgs -join [Environment]::NewLine)) }"
         "if (`$CommandArgs.Count -ge 2 -and `$CommandArgs[0] -eq 'jb' -and `$CommandArgs[1] -eq 'inspectcode') {"
         '    exit [int]$env:HARNESS_INSPECTCODE_TEST_EXIT'
         '}'
@@ -273,10 +274,46 @@ try {
         Assert-That 'inspectcode: a missing SARIF report fails closed' `
             ($r.Exit -eq 1 -and $r.Output -match 'GATE COULD NOT RUN' -and $r.Output -match 'no SARIF report') `
             "exit $($r.Exit) - a successful process without its promised report is inconclusive"
+
+        $env:HARNESS_INSPECTCODE_TEST_EXIT = '3'
+        $argsFile = Join-Path $repo '.inspectcode-args.txt'
+        $env:HARNESS_INSPECTCODE_TEST_ARGS = $argsFile
+        New-Item -ItemType Directory -Path (Join-Path $repo 'src/A') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $repo 'src/A/Foo.cs') -Encoding UTF8 -Value 'namespace A; public class Foo { public int Run() => 1; }'
+        $r = Invoke-Gate -Repo $repo -Script 'run-jetbrains-inspectcode.ps1' `
+            -GateArgs @('-Files', 'src/A/Foo.cs', '-NoBuild')
+        $includeArgs = if (Test-Path -LiteralPath $argsFile) { (Get-Content -LiteralPath $argsFile -Raw) -split '\r?\n' } else { @() }
+        Assert-That 'inspectcode include preserves the requested directory' `
+            ($r.Exit -eq 2 -and $includeArgs -contains '--include=src/A/Foo.cs') `
+            "include args: $($includeArgs -join ' ')"
+
+        $subRepo = Join-Path ([System.IO.Path]::GetTempPath()) ("harness-inspect-sub-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path (Join-Path $subRepo 'sub/src/A') -Force | Out-Null
+        $repos += $subRepo
+        Set-Content -LiteralPath (Join-Path $subRepo 'sub/Foo.cs') -Encoding UTF8 -Value 'namespace Sub; public class Foo { public int Run() => 1; }'
+        Set-Content -LiteralPath (Join-Path $subRepo 'sub/src/A/Foo.cs') -Encoding UTF8 -Value 'namespace A; public class Foo { public int Run() => 1; }'
+        Set-Content -LiteralPath (Join-Path $subRepo 'sub/Sub.csproj') -Encoding UTF8 -Value '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>'
+        Set-Content -LiteralPath (Join-Path $subRepo 'sub/Sub.sln') -Encoding UTF8 -Value 'Microsoft Visual Studio Solution File, Format Version 12.00'
+        & pwsh -NoProfile -File $installer $subRepo *>&1 | Out-Null
+
+        $r = Invoke-Gate -Repo $subRepo -Script 'run-jetbrains-inspectcode.ps1' `
+            -GateArgs @('-Files', 'sub/Foo.cs', '-NoBuild')
+        $includeArgs = if (Test-Path -LiteralPath $argsFile) { (Get-Content -LiteralPath $argsFile -Raw) -split '\r?\n' } else { @() }
+        Assert-That 'inspectcode include keeps a solution-folder file findable in a subfolder solution' `
+            ($r.Exit -eq 2 -and $includeArgs -contains '--include=Foo.cs') `
+            "include args: $($includeArgs -join ' ')"
+
+        $r = Invoke-Gate -Repo $subRepo -Script 'run-jetbrains-inspectcode.ps1' `
+            -GateArgs @('-Files', 'sub/src/A/Foo.cs', '-NoBuild')
+        $includeArgs = if (Test-Path -LiteralPath $argsFile) { (Get-Content -LiteralPath $argsFile -Raw) -split '\r?\n' } else { @() }
+        Assert-That 'inspectcode include stays solution-relative in a subfolder solution' `
+            ($r.Exit -eq 2 -and $includeArgs -contains '--include=src/A/Foo.cs') `
+            "include args: $($includeArgs -join ' ')"
     }
     finally {
         $env:PATH = $originalPath
         Remove-Item Env:\HARNESS_INSPECTCODE_TEST_EXIT -ErrorAction SilentlyContinue
+        Remove-Item Env:\HARNESS_INSPECTCODE_TEST_ARGS -ErrorAction SilentlyContinue
     }
 
     # ── Vulnerable packages: a scan that enumerated nothing is not clean ──────

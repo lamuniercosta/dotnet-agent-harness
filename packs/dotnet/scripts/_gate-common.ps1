@@ -144,6 +144,13 @@ function Resolve-BuildTarget {
             Where-Object { -not (Test-HarnessExcludedPath -Path $_.FullName -RepoRoot $RepoRoot) }
     )
 
+    if ($projects.Count -eq 0) {
+        $projects = @(
+            Get-ChildItem -Path $RepoRoot -Include '*.csproj' -File -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { -not (Test-HarnessExcludedPath -Path $_.FullName -RepoRoot $RepoRoot) }
+        )
+    }
+
     if ($projects.Count -eq 1) {
         return $projects[0].FullName
     }
