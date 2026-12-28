@@ -79,3 +79,13 @@ function Get-MutatedFileLines {
 
     return @($head + $MutatedScenario + $tail)
 }
+
+function ConvertTo-VsTestFilterValue {
+    <#
+      Escapes characters with syntactic meaning in a VSTest --filter value:
+      \ ( ) & | = ! ~
+    #>
+    param([string]$Value)
+
+    return $Value -replace '([\\()&|=!~])', '\$1'
+}

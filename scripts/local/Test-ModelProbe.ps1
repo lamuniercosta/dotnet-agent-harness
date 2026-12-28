@@ -160,9 +160,11 @@ function Test-ProcessAlive {
 
 function ConvertTo-QuotedArg {
     param([string]$Value)
-    if ([string]::IsNullOrEmpty($Value)) { return $Value }
+    if ([string]::IsNullOrEmpty($Value)) { return '""' }
     if ($Value -notmatch '[\s"]') { return $Value }
-    return '"' + ($Value -replace '"', '\"') + '"'
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
 }
 
 function Get-TreeKillCommand {
@@ -950,9 +952,10 @@ function Invoke-ProbeLaunch {
     }
 
     # Start-Process still used for file redirection of stdout/stderr/stdin.
+    $startArgs = @($psi.ArgumentList | ForEach-Object { ConvertTo-QuotedArg $_ })
     $start = @{
         FilePath               = $psi.FileName
-        ArgumentList           = @($psi.ArgumentList)
+        ArgumentList           = $startArgs
         WorkingDirectory       = $Launch.WorkDir
         PassThru               = $true
         NoNewWindow            = $true

@@ -1406,22 +1406,72 @@ if ($RolePromptOnly) {
         }
         $anvilRoleB6 = Join-Path $rolesDirB6 $mapB6.seats[0].roleId 'role.json'
         [System.IO.File]::WriteAllText($anvilRoleB6, "{ invalid json", [System.Text.UTF8Encoding]::new($false))
-        $b6Snap = @{}
-        foreach ($f in @(Get-ChildItem -LiteralPath $rolesDirB6 -Recurse -File | Where-Object { $_.Name -in @('role.json','AGENTS.md','CLAUDE.md') })) {
-            try { $b6Snap[$f.FullName] = [System.IO.File]::ReadAllBytes($f.FullName) } catch {}
+        $b6TargetNames = @('role.json','AGENTS.md','CLAUDE.md')
+        $b6ExpectedCount = @($mapB6.seats).Count * $b6TargetNames.Count
+        $b6Snap = [System.Collections.Generic.Dictionary[string, byte[]]]::new([StringComparer]::OrdinalIgnoreCase)
+        $b6SnapIssues = [System.Collections.Generic.List[string]]::new()
+        try {
+            $b6PreFiles = @(Get-ChildItem -LiteralPath $rolesDirB6 -Recurse -File -ErrorAction Stop | Where-Object { $_.Name -in $b6TargetNames })
+        } catch {
+            $b6PreFiles = @()
+            $b6SnapIssues.Add("pre-sync enumeration failed: $_")
         }
+        if ($b6PreFiles.Count -eq 0) {
+            $b6SnapIssues.Add("no targeted files found in $rolesDirB6")
+        } elseif ($b6PreFiles.Count -ne $b6ExpectedCount) {
+            $b6SnapIssues.Add("expected $b6ExpectedCount targeted files before sync, found $($b6PreFiles.Count)")
+        }
+        foreach ($f in $b6PreFiles) {
+            try {
+                $b6Snap[$f.FullName] = [System.IO.File]::ReadAllBytes($f.FullName)
+            } catch {
+                $b6SnapIssues.Add("failed to snapshot '$($f.FullName)': $_")
+            }
+        }
+        Assert-True 'B6 fatal scrub restore: complete pre-sync snapshot' ($b6SnapIssues.Count -eq 0 -and $b6Snap.Count -eq $b6ExpectedCount) "$b6ExpectedCount files snapshotted" ($b6SnapIssues -join '; ')
         $b6Res = Invoke-IsolatedPwsh -HomeDir $rolePromptIsoHome -File $syncScript -ArgumentList @('-SyncRoles', '-RolesDir', $rolesDirB6, '-SeatMapPath', $rolePromptLivePath)
         Assert-True 'B6 fatal scrub restore: exit 1' ($b6Res.ExitCode -eq 1) '1' ("exit=$($b6Res.ExitCode)`n$($b6Res.StdOut)`n$($b6Res.StdErr)")
-        $b6Restored = $true
-        foreach ($p in $b6Snap.Keys) {
-            if (-not (Test-Path -LiteralPath $p)) { $b6Restored = $false; break }
-            $cur = [System.IO.File]::ReadAllBytes($p)
-            $pre = $b6Snap[$p]
-            if ($cur.Length -ne $pre.Length) { $b6Restored = $false; break }
-            for ($i=0; $i -lt $cur.Length; $i++) { if ($cur[$i] -ne $pre[$i]) { $b6Restored = $false; break } }
-            if (-not $b6Restored) { break }
+        $b6RestoreIssues = [System.Collections.Generic.List[string]]::new()
+        $b6PostSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        try {
+            foreach ($f in @(Get-ChildItem -LiteralPath $rolesDirB6 -Recurse -File -ErrorAction Stop | Where-Object { $_.Name -in $b6TargetNames })) {
+                [void]$b6PostSet.Add($f.FullName)
+            }
+        } catch {
+            $b6RestoreIssues.Add("post-sync enumeration failed: $_")
         }
-        Assert-True 'B6 fatal scrub restore: byte-identical restoration' $b6Restored 'restored' 'not restored'
+        if ($b6SnapIssues.Count -gt 0 -or $b6Snap.Count -ne $b6ExpectedCount) {
+            $b6RestoreIssues.Add("pre-sync snapshot incomplete (expected $b6ExpectedCount, captured $($b6Snap.Count))")
+        }
+        foreach ($p in $b6Snap.Keys) {
+            if (-not $b6PostSet.Contains($p)) {
+                $b6RestoreIssues.Add("missing after sync: $p")
+                continue
+            }
+            try {
+                $cur = [System.IO.File]::ReadAllBytes($p)
+            } catch {
+                $b6RestoreIssues.Add("failed to read '$p' after sync: $_")
+                continue
+            }
+            $pre = $b6Snap[$p]
+            if ($cur.Length -ne $pre.Length) {
+                $b6RestoreIssues.Add("length mismatch for '$p' (before=$($pre.Length), after=$($cur.Length))")
+                continue
+            }
+            for ($i = 0; $i -lt $cur.Length; $i++) {
+                if ($cur[$i] -ne $pre[$i]) {
+                    $b6RestoreIssues.Add("byte mismatch for '$p' at offset $i")
+                    break
+                }
+            }
+        }
+        foreach ($p in $b6PostSet) {
+            if (-not $b6Snap.ContainsKey($p)) {
+                $b6RestoreIssues.Add("unexpected file appeared after sync: $p")
+            }
+        }
+        Assert-True 'B6 fatal scrub restore: byte-identical restoration' ($b6RestoreIssues.Count -eq 0) 'restored' ($b6RestoreIssues -join '; ')
 
         Write-Host ''
         if ($failures -gt 0) {
@@ -2593,7 +2643,8 @@ try {
     }
     $swapA5NonNumeric = Invoke-IsolatedPwsh -HomeDir $dev234Home -File $syncScript -ArgumentList @('-Seat', 'Anvil', '-Rung', 'first', '-SyncRoles', '-SeatMapPath', $dev234MapPath)
     Assert-True 'A5 swap with non-numeric tier fails non-zero' ($swapA5NonNumeric.ExitCode -ne 0) 'non-zero' ([string]$swapA5NonNumeric.ExitCode)
-    Assert-True 'TW2 non-numeric tier names seat and floor rung' (Test-TextContains $swapA5NonNumeric.StdErr $dev234InvalidTierLiteral) $dev234InvalidTierLiteral $swapA5NonNumeric.StdErr
+    $nonNumericTierLiteral = "Seat 'Anvil' rung 'floor' has invalid tier 'invalid'"
+    Assert-True 'TW2 non-numeric tier names seat and floor rung' (Test-TextContains $swapA5NonNumeric.StdErr $nonNumericTierLiteral) $nonNumericTierLiteral $swapA5NonNumeric.StdErr
 
     Copy-Item -LiteralPath $examplePath -Destination $dev234MapPath
     & $mutateSeat $dev234MapPath 'Anvil' {

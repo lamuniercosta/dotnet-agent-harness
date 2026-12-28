@@ -211,7 +211,7 @@ function Get-SeatMapViolations {
         $Map
     )
 
-    $knownHosts = @('claude', 'cursor', 'agy', 'junie', 'gemini', 'opencode', 'codex')
+    $knownHosts = @('claude', 'cursor', 'agy', 'junie', 'gemini', 'opencode', 'codex', 'pi', 'muse')
     $validEvidence = @('measured', 'cleared', 'probed', 'unmeasured')
     $validPools = @('CLAUDE', 'CODEX', 'CURSOR', 'AGY-G', 'AGY-C', 'JETBRAINS', 'GEMINI', 'OPENROUTER', 'DEEPSEEK', 'ZEN')
     $validCostSources = @('actual', 'estimated', 'unknown')
@@ -390,14 +390,8 @@ function Get-SeatMapViolations {
                 $tierRaw = $cell.tier
                 if ($null -ne $tierRaw -and [string]$tierRaw -ne '') {
                     $tierNum = 0
-                    $isNumeric = $tierRaw -is [int] -or $tierRaw -is [long] -or $tierRaw -is [decimal] -or $tierRaw -is [double]
-                    if ($isNumeric) {
-                        $tierNum = [int]$tierRaw
-                    } else {
-                        $parsed = [int]::TryParse([string]$tierRaw, [ref]$tierNum)
-                        if (-not $parsed) { $tierNum = 0 }
-                    }
-                    if ($tierNum -lt 0 -or $tierNum -gt 4) {
+                    $tierValid = [int]::TryParse([string]$tierRaw, [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$tierNum) -and $tierNum -ge 0 -and $tierNum -le 4
+                    if (-not $tierValid) {
                         $failures.Add("Seat '$codename' rung '$r' has invalid tier '$tierRaw' (expected 0-4).")
                     }
                 }
