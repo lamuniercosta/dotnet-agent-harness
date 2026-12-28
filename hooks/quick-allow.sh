@@ -43,7 +43,7 @@ _quick_allow_main() {
     fi
     hook_file="$CLAUDE_PROJECT_DIR/scripts/hooks/$HOOK.ps1"
     actual_sha=""
-    if [ "${#payload}" -le 16384 ] && [ -n "$expected_sha" ] && read -r actual_sha _ < <(sha256sum < "$hook_file" 2>/dev/null) && { [ "$actual_sha" = "$expected_sha" ] || [ "$actual_sha" = "$expected_sha_crlf" ]; }; then
+    if [ "${#payload}" -le 16384 ]; then
         low=${payload,,}
         if [[ $payload != *[![:print:]]* ]]; then
             re_esc='(^|[^\\])(\\\\)*\\[^"\\/nrt]'
@@ -90,6 +90,12 @@ _quick_allow_main() {
                         ;;
                 esac
             fi
+        fi
+    fi
+    if [ "$allow" = "1" ]; then
+        actual_sha=""
+        if ! { [ -n "$expected_sha" ] && read -r actual_sha _ < <(sha256sum < "$hook_file" 2>/dev/null) && { [ "$actual_sha" = "$expected_sha" ] || [ "$actual_sha" = "$expected_sha_crlf" ]; }; }; then
+            allow=0
         fi
     fi
     if [ "$allow" = "1" ]; then
