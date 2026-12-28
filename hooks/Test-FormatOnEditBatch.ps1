@@ -645,6 +645,99 @@ dotnet_diagnostic.IDE0005.severity = warning
     if ($verifyExit -eq 0) { throw "style: dotnet format --verify-no-changes did not report the planted unused using (exit 0, still present): $($styleContent)" }
     Write-Host "EXTRA: planted style problem not fixed by hook, reported by --verify-no-changes (exit $verifyExit)"
 
+    # --- fallback cases: #if DEBUG, parent .globalconfig, mixed batch ---
+    $extraCsproj = Join-Path $extraProj 'ExtraProj.csproj'
+    $ifDebugFile = Join-Path $extraProj 'IfDebug.cs'
+    $plainFile = Join-Path $extraProj 'Plain.cs'
+    Set-Content -LiteralPath $ifDebugFile -Value "namespace ExtraProj;`npublic class IfDebug`n{`n#if DEBUG`n    public int D{get;set;}=1;`n#endif`n}`n" -Encoding UTF8
+    Set-Content -LiteralPath $plainFile -Value "namespace ExtraProj;public class Plain{public int P{get;set;}=1;}" -Encoding UTF8
+
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $ifRes = Invoke-FormatOnEditHook -Cwd $extraProj -CommandText ('*** Update File: ' + $ifDebugFile) -StderrPath (Join-Path $tempRoot 'stderr-ifdebug.txt')
+    if ($ifRes.ExitCode -ne 0) { throw "fallback: hook exit code $($ifRes.ExitCode) on #if DEBUG file" }
+    $ifCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($ifCalls.Count -ne 1 -or ($ifCalls[0].argv -contains '--folder')) { throw "fallback: expected 1 project call (no --folder) for #if DEBUG file, got $($ifCalls.Count)" }
+    $ifContent = Get-Content -LiteralPath $ifDebugFile -Raw
+    if ($ifContent -notmatch '(?m)^  public int D \{ get; set; \} = 1;') { throw "fallback: #if DEBUG body was not formatted: $ifContent" }
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = $oldPath
+        $null = @(& dotnet format whitespace $extraCsproj --include 'IfDebug.cs' --verify-no-changes 2>&1)
+        $ifVerifyExit = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    if ($ifVerifyExit -ne 0) { throw "fallback: dotnet format whitespace --verify-no-changes failed for #if DEBUG (exit $ifVerifyExit)" }
+    Write-Host "FALLBACK: #if DEBUG formatted via project and passed --verify-no-changes"
+
+    # Mixed batch: plain file + #if file in the same project -> both --folder and project calls.
+    Set-Content -LiteralPath $ifDebugFile -Value "namespace ExtraProj;`npublic class IfDebug`n{`n#if DEBUG`n    public int D{get;set;}=2;`n#endif`n}`n" -Encoding UTF8
+    Set-Content -LiteralPath $plainFile -Value "namespace ExtraProj;public class Plain{public int P{get;set;}=2;}" -Encoding UTF8
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $mixedBatchCmd = @(
+        ('*** Update File: ' + $plainFile),
+        ('*** Update File: ' + $ifDebugFile)
+    ) -join "`n"
+    $mbRes = Invoke-FormatOnEditHook -Cwd $extraProj -CommandText $mixedBatchCmd -StderrPath (Join-Path $tempRoot 'stderr-mixed-batch.txt')
+    if ($mbRes.ExitCode -ne 0) { throw "fallback: hook exit code $($mbRes.ExitCode) on mixed batch" }
+    $mbCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($mbCalls.Count -ne 2) { throw "fallback: expected 2 calls (folder + project) for mixed batch, got $($mbCalls.Count)" }
+    $folderCall = @($mbCalls | Where-Object { $_.argv -contains '--folder' })
+    $projectCall = @($mbCalls | Where-Object { -not ($_.argv -contains '--folder') })
+    if ($folderCall.Count -ne 1 -or $projectCall.Count -ne 1) { throw "fallback: mixed batch did not split into 1 folder call and 1 project call" }
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = $oldPath
+        $null = @(& dotnet format whitespace $extraCsproj --include 'Plain.cs' 'IfDebug.cs' --verify-no-changes 2>&1)
+        $mbVerifyExit = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    if ($mbVerifyExit -ne 0) { throw "fallback: dotnet format whitespace --verify-no-changes failed for mixed batch (exit $mbVerifyExit)" }
+    Write-Host "FALLBACK: mixed batch (plain + #if) split into folder + project calls and passed --verify-no-changes"
+
+    # Parent .globalconfig with indent_size = 2 -> project call and passes --verify-no-changes.
+    $globalCfgRoot = Join-Path $tempRoot 'GlobalCfgRoot'
+    $globalCfgProj = Join-Path $globalCfgRoot 'GlobalCfgProj'
+    $null = New-Item -ItemType Directory -Force -Path $globalCfgProj
+    Set-Content -LiteralPath (Join-Path $globalCfgRoot '.globalconfig') -Value @"
+is_global = true
+indent_style = space
+indent_size = 2
+"@ -Encoding UTF8
+    $globalCfgCsproj = Join-Path $globalCfgProj 'GlobalCfgProj.csproj'
+    Set-Content -LiteralPath $globalCfgCsproj -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+"@ -Encoding UTF8
+    $globalCfgFile = Join-Path $globalCfgProj 'GlobalCfg.cs'
+    Set-Content -LiteralPath $globalCfgFile -Value "namespace GlobalCfgProj;`npublic class GlobalCfg`n{`n    public int G { get; set; }`n}`n" -Encoding UTF8
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $gcRes = Invoke-FormatOnEditHook -Cwd $globalCfgProj -CommandText ('*** Update File: ' + $globalCfgFile) -StderrPath (Join-Path $tempRoot 'stderr-globalcfg.txt')
+    if ($gcRes.ExitCode -ne 0) { throw "fallback: hook exit code $($gcRes.ExitCode) on .globalconfig file" }
+    $gcCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($gcCalls.Count -ne 1 -or ($gcCalls[0].argv -contains '--folder')) { throw "fallback: expected 1 project call (no --folder) for .globalconfig file, got $($gcCalls.Count)" }
+    $gcContent = Get-Content -LiteralPath $globalCfgFile -Raw
+    if ($gcContent -notmatch '(?m)^  public int G \{ get; set; \}') { throw "fallback: parent .globalconfig indent_size=2 not applied: $gcContent" }
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = $oldPath
+        $null = @(& dotnet format whitespace $globalCfgCsproj --verify-no-changes 2>&1)
+        $gcVerifyExit = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    if ($gcVerifyExit -ne 0) { throw "fallback: dotnet format whitespace --verify-no-changes failed for .globalconfig (exit $gcVerifyExit)" }
+    Write-Host "FALLBACK: parent .globalconfig formatted via project and passed --verify-no-changes"
+
     $success = $true
 } finally {
     if ($env:PATH -and $shimDir) {
