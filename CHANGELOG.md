@@ -48,6 +48,7 @@ means a consuming repo's gates may start failing on code that previously passed.
 
 ### Changed
 
+- **`format-on-edit.ps1` now runs `dotnet format whitespace` on the project folder instead of the whole project.** It reads only the edited files, so it no longer loads the project through MSBuild or runs analyzers on every edit. It fixes whitespace only; style fixes stay with `dotnet format --verify-no-changes` in `/verify` phase 8 and CI.
 - **The Roslyn and complexity gates reuse one analyzer build when the tree has not changed.** `Invoke-AnalyzerBuild` in `_gate-common.ps1` caches the last successful build's output in the worktree's git directory and reuses it on the next gate run. Any difference in the tree forces a rebuild, as does an entry older than 60 minutes. Set `HARNESS_ANALYZER_REUSE=0` to switch reuse off. `Test-AnalyzerBuildReuse.ps1` covers the contract and is registered in CI.
 
 - **The `/verify` pipeline reuses its Phase 1 build in Phase 4 (InspectCode) and Phase 6 (property tests).** `run-property-tests.ps1` adds `-NoBuild`, passing `--no-build` to `dotnet test` and skipping its own build when the caller has just built the current code. `skills/verify/SKILL.md` passes `-NoBuild` to `run-jetbrains-inspectcode.ps1` (Phase 4) and `run-property-tests.ps1` (Phase 6) in the full-pipeline block only; standalone, refactor-gate, and post-edit runs omit the switch. `Test-PropertyGate.ps1` adds cases for `-NoBuild` on a fresh build and on missing `bin` folders (multi- and single-project, verifying exit 1).

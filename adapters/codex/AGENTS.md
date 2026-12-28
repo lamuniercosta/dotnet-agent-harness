@@ -236,7 +236,7 @@ The harness installs `.codex/hooks.json` with four protections:
 - `secret-scan.ps1` warns when a submitted prompt contains a credential shape;
 - `guard.ps1` blocks the narrow set of destructive shell commands, writes outside
   the session worktree boundary (for listed file-write tools when CWD is available), and protected file writes listed under [Non-negotiables](#non-negotiables);
-- `format-on-edit.ps1` formats edited C# files; and
+- `format-on-edit.ps1` applies whitespace formatting to edited C# files (style fixes stay with the `dotnet format --verify-no-changes` gate); and
 - `gate-nudge.ps1` reminds the agent that analyzer gates remain pending.
 
 Project-local hooks run only after the project is trusted **and each exact hook

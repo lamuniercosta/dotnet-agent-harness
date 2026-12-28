@@ -56,7 +56,7 @@ function Read-DotnetSpyLog {
     param([Parameter(Mandatory = $true)] [string] $LogFile)
 
     if (-not (Test-Path -LiteralPath $LogFile)) { return @() }
-    $lines = Get-Content -LiteralPath $LogFile -ErrorAction SilentlyContinue
+    $lines = Get-Content -LiteralPath $LogFile -Encoding UTF8 -ErrorAction SilentlyContinue
     if (-not $lines) { return @() }
 
     $entries = @()
@@ -86,7 +86,8 @@ function Extract-DotnetFormatProject {
         [Parameter(Mandatory = $true)] [object] $Call
     )
     $args = $Call.argv
-    if ($args.Count -lt 2) { return $null }
+    if ($args.Count -lt 3) { return $null }
+    if ($args[1] -eq 'whitespace') { return $args[2] }
     return $args[1]
 }
 
@@ -121,8 +122,7 @@ param([Parameter(ValueFromRemainingArguments=$true)] [string[]] $Args)
 
 $argvOut = @($Args)
 try {
-    $projPath = $Args[1]
-    $projDir = Split-Path -Parent $projPath
+    $projDir = if ($Args.Count -gt 2 -and $Args[1] -eq 'whitespace') { $Args[2] } else { Split-Path -Parent $Args[1] }
     $incIdx = -1
     for ($k = 0; $k -lt $Args.Count; $k++) {
         if ($Args[$k] -eq '--include') { $incIdx = $k; break }
@@ -159,8 +159,7 @@ param([Parameter(ValueFromRemainingArguments=$true)] [string[]] $Args)
 
 $argvOut = @($Args)
 try {
-    $projPath = $Args[1]
-    $projDir = Split-Path -Parent $projPath
+    $projDir = if ($Args.Count -gt 2 -and $Args[1] -eq 'whitespace') { $Args[2] } else { Split-Path -Parent $Args[1] }
     $incIdx = -1
     for ($k = 0; $k -lt $Args.Count; $k++) {
         if ($Args[$k] -eq '--include') { $incIdx = $k; break }
@@ -369,8 +368,8 @@ namespace Orphan;public class Orphan{public int X{get;set;}}
     if ($uniqueProjects.Count -ne 2) { throw "Expected 2 projects formatted in batch payload" }
 
     # --- A4: assert batch --include values per project ---------------------
-    $projACsproj = Join-Path (Join-Path $batchRoot 'ProjectA') 'ProjectA.csproj'
-    $projBCsproj = Join-Path (Join-Path $batchRoot 'ProjectB') 'ProjectB.csproj'
+    $projACsproj = Join-Path $batchRoot 'ProjectA'
+    $projBCsproj = Join-Path $batchRoot 'ProjectB'
 
     foreach ($call in $batchFormatCalls) {
         $proj = Extract-DotnetFormatProject -Call $call
@@ -543,6 +542,108 @@ namespace Orphan;public class Orphan{public int X{get;set;}}
     if ($mixedRes.StdOut -ne '') { throw "hook wrote stdout during mixed payload" }
     $mixedCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
     if ($mixedCalls.Count -ne 0) { throw "Expected 0 dotnet format calls for non-.cs/nonexistent payload" }
+
+    # --- extra cases: .editorconfig whitespace, unused private method, unicode, syntax error ---
+    $extraProj = Join-Path $tempRoot 'ExtraProj'
+    $null = New-Item -ItemType Directory -Force -Path $extraProj
+    Set-Content -LiteralPath (Join-Path $extraProj 'ExtraProj.csproj') -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+"@ -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $extraProj '.editorconfig') -Value @"
+root = true
+
+[*.cs]
+indent_style = space
+indent_size = 2
+dotnet_diagnostic.IDE0051.severity = warning
+"@ -Encoding UTF8
+    $wsFile = Join-Path $extraProj 'Whitespace.cs'
+    $unusedFile = Join-Path $extraProj 'Unused.cs'
+    $accentFile = Join-Path $extraProj ('Caf' + [char]0x00E9 + ' File.cs')
+    $syntaxFile = Join-Path $extraProj 'SyntaxErr.cs'
+
+    Set-Content -LiteralPath $wsFile -Value "namespace ExtraProj;`npublic class Whitespace`n{`n    public int X { get; set; }`n}`n" -Encoding UTF8
+    Set-Content -LiteralPath $unusedFile -Value "namespace ExtraProj;`npublic class Unused`n{`n  private void NeverCalled() { }`n}`n" -Encoding UTF8
+    Set-Content -LiteralPath $accentFile -Value "namespace ExtraProj;public class Cafe{public int X{get;set;}=1;}" -Encoding UTF8
+    Set-Content -LiteralPath $syntaxFile -Value "namespace ExtraProj; public class Broken { public void M( {" -Encoding UTF8
+
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $twoCmd = @(
+        ('*** Update File: ' + $wsFile),
+        ('*** Update File: ' + $unusedFile)
+    ) -join "`n"
+    $twoRes = Invoke-FormatOnEditHook -Cwd $extraProj -CommandText $twoCmd -StderrPath (Join-Path $tempRoot 'stderr-two.txt')
+    if ($twoRes.ExitCode -ne 0) { throw "extra: hook exit code $($twoRes.ExitCode) on two-file payload" }
+    $twoCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($twoCalls.Count -ne 1) { throw "extra: expected 1 call for two files in one project, got $($twoCalls.Count)" }
+    $wsContent = Get-Content -LiteralPath $wsFile -Raw
+    if ($wsContent -notmatch '(?m)^  public int X') { throw "extra: .editorconfig indent_size=2 not applied: $wsContent" }
+    $unusedContent = Get-Content -LiteralPath $unusedFile -Raw
+    if ($unusedContent -notmatch 'NeverCalled') { throw "extra: unused private method was deleted" }
+    Write-Host "EXTRA: .editorconfig whitespace + unused private method + two-file single call verified"
+
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $accentRes = Invoke-FormatOnEditHook -Cwd $extraProj -CommandText ('*** Update File: ' + $accentFile) -StderrPath (Join-Path $tempRoot 'stderr-accent.txt')
+    if ($accentRes.ExitCode -ne 0) { throw "extra: hook exit code $($accentRes.ExitCode) on accent file" }
+    $accentCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($accentCalls.Count -ne 1) { throw "extra: expected 1 call for accent file, got $($accentCalls.Count)" }
+    $accentInc = @(Extract-IncludesAfterIncludeFlag -Argv $accentCalls[0].argv)
+    if ($accentInc.Count -ne 1 -or $accentInc[0] -ne $accentFile) { throw "extra: accent file include mismatch: $($accentInc -join ',')" }
+    $accentContent = Get-Content -LiteralPath $accentFile -Raw
+    if ($accentContent -notmatch '\{ get; set; \} = 1;') { throw "extra: accent file content was not formatted: $accentContent" }
+    Write-Host "EXTRA: space + accented file name verified"
+
+    $syntaxRes = Invoke-FormatOnEditHook -Cwd $extraProj -CommandText ('*** Update File: ' + $syntaxFile) -StderrPath (Join-Path $tempRoot 'stderr-syntax.txt')
+    if ($syntaxRes.ExitCode -ne 0) { throw "extra: hook exit code $($syntaxRes.ExitCode) on syntax error file" }
+    $syntaxContent = Get-Content -LiteralPath $syntaxFile -Raw
+    if ($syntaxContent -notmatch 'Broken' -or $syntaxContent -notmatch 'M\(') { throw "extra: syntax error file lost original words: $syntaxContent" }
+    Write-Host "EXTRA: syntax error file exited 0"
+
+    # --- style problem: hook must NOT fix it, full verify must still report it ---
+    $styleProj = Join-Path $tempRoot 'StyleProj'
+    $null = New-Item -ItemType Directory -Force -Path $styleProj
+    $styleCsproj = Join-Path $styleProj 'StyleProj.csproj'
+    Set-Content -LiteralPath $styleCsproj -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+"@ -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $styleProj '.editorconfig') -Value @"
+root = true
+
+[*.cs]
+indent_style = space
+indent_size = 2
+dotnet_diagnostic.IDE0005.severity = warning
+"@ -Encoding UTF8
+    $styleFile = Join-Path $styleProj 'Style.cs'
+    Set-Content -LiteralPath $styleFile -Value "using System;`n`nnamespace StyleProj;`npublic class Style`n{`n  public int X { get; set; }`n}`n" -Encoding UTF8
+    $styleRes = Invoke-FormatOnEditHook -Cwd $styleProj -CommandText ('*** Update File: ' + $styleFile) -StderrPath (Join-Path $tempRoot 'stderr-style.txt')
+    if ($styleRes.ExitCode -ne 0) { throw "style: hook exit code $($styleRes.ExitCode) on style file" }
+    $styleContent = Get-Content -LiteralPath $styleFile -Raw
+    if ($styleContent -notmatch 'using System;') { throw "style: hook fixed the unused using (whitespace-only hook must not): $styleContent" }
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = $oldPath
+        $verifyOut = @(& dotnet format $styleCsproj --verify-no-changes 2>&1)
+        $verifyExit = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    if ($verifyExit -eq 0) { throw "style: dotnet format --verify-no-changes did not report the planted unused using (exit 0, still present): $($styleContent)" }
+    Write-Host "EXTRA: planted style problem not fixed by hook, reported by --verify-no-changes (exit $verifyExit)"
 
     $success = $true
 } finally {

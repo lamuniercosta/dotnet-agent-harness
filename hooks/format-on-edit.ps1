@@ -4,7 +4,8 @@
 
   Keeps the working tree formatted as the agent works, so `dotnet format
   --verify-no-changes` (verify phase 8) does not fail at the end of a session
-  over whitespace nobody chose.
+  over whitespace nobody chose. It fixes whitespace only; style fixes stay
+  with `dotnet format --verify-no-changes` in `/verify` phase 8 and CI.
 
   Non-blocking by design: always exits 0. A formatter that can fail a turn is a
   formatter that gets disabled.
@@ -23,6 +24,9 @@ function Allow {
     exit 0
 }
 
+# Hosts send the payload as UTF-8 JSON; a Windows child inheriting an OEM
+# console code page would mojibake non-ASCII paths and skip those files.
+try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
 $raw = [Console]::In.ReadToEnd()
 if ([string]::IsNullOrWhiteSpace($raw)) { Allow }
 
@@ -135,7 +139,7 @@ foreach ($kvp in $filesByProject.GetEnumerator()) {
     $includeRelFiles = foreach ($f in $includeFiles) {
         [System.IO.Path]::GetRelativePath($projectDir, $f)
     }
-    $dotnetArgs = @('format', $project, '--include') + $includeRelFiles + @('--verbosity', 'quiet')
+    $dotnetArgs = @('format', 'whitespace', $projectDir, '--folder', '--include') + $includeRelFiles + @('--verbosity', 'quiet')
     $origLocation = Get-Location
     try {
         Set-Location -LiteralPath $projectDir
