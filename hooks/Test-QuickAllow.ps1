@@ -109,6 +109,14 @@ function ConvertTo-CrlfText {
     return ((ConvertTo-LfText $Text) -replace "`n", "`r`n")
 }
 
+function Write-FakeProgram {
+    param([string]$Path, [string]$Content)
+    [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
+    if (-not $IsWindows) {
+        [System.IO.File]::SetUnixFileMode($Path, [System.IO.UnixFileMode]'UserRead,UserWrite,UserExecute,GroupRead,GroupExecute,OtherRead,OtherExecute')
+    }
+}
+
 $script:FakePwshDir = $null
 $script:FakePwshMarker = $null
 function Get-FakePwshDir {
@@ -118,7 +126,7 @@ function Get-FakePwshDir {
     $script:FakePwshMarker = Join-Path $dir 'pwsh-stdin.txt'
     $markerPosix = ConvertTo-PosixPath $script:FakePwshMarker
     $fakePwsh = Join-Path $dir 'pwsh'
-    [System.IO.File]::WriteAllText($fakePwsh, "#!/usr/bin/env bash`ncat > `"$markerPosix`"`n", [System.Text.UTF8Encoding]::new($false))
+    Write-FakeProgram $fakePwsh "#!/usr/bin/env bash`ncat > `"$markerPosix`"`n"
     $script:FakePwshDir = $dir
     return $dir
 }
@@ -498,6 +506,32 @@ foreach ($name in $e2eNames) {
 }
 
 Write-Host ''
+Write-Host 'Verifying fake pwsh is on PATH and called:'
+$fakePwshDirPath = Get-FakePwshDir
+$fakePwshPosix = ConvertTo-PosixPath $fakePwshDirPath
+$fakePwshExePosix = ConvertTo-PosixPath (Join-Path $fakePwshDirPath 'pwsh')
+$fakePwshPath = "$fakePwshPosix`:$($env:PATH)"
+$script:checks++
+$whichPwsh = Invoke-Process -FileName $bash -Arguments @('-c', 'command -v pwsh') -InputText '' -EnvOverrides @{ PATH = $fakePwshPath }
+$resolvedPwsh = $whichPwsh.Stdout.Trim()
+if ($whichPwsh.ExitCode -eq 0 -and $resolvedPwsh -eq $fakePwshExePosix) {
+    Write-Host "  ok       command -v pwsh resolves to fake pwsh ($resolvedPwsh)"
+}
+else {
+    Write-CheckFail "command -v pwsh resolved to '$resolvedPwsh' (exit=$($whichPwsh.ExitCode)), expected '$fakePwshExePosix'"
+}
+$script:checks++
+Reset-FakePwsh
+$probePwsh = Invoke-Process -FileName $bash -Arguments @('-c', 'pwsh -NoProfile') -InputText 'fake-pwsh-probe' -EnvOverrides @{ PATH = $fakePwshPath }
+$probeContent = if (Test-FakePwshCalled) { [System.IO.File]::ReadAllText($script:FakePwshMarker) } else { '<not called>' }
+if ($probePwsh.ExitCode -eq 0 -and (Test-FakePwshCalled) -and $probeContent -eq 'fake-pwsh-probe') {
+    Write-Host '  ok       fake pwsh probe created marker with expected stdin'
+}
+else {
+    Write-CheckFail "fake pwsh probe failed (exit=$($probePwsh.ExitCode), called=$(Test-FakePwshCalled), content='$probeContent')"
+}
+
+Write-Host ''
 Write-Host 'Verifying quick path avoids pwsh (full Claude Code payload shape):'
 Assert-QuickPath 'dotnet build' 'guard' (Bash 'dotnet build') $installedPosix
 Assert-QuickPath '15 KB command' 'guard' $mediumCmd $installedPosix
@@ -601,8 +635,31 @@ $fakeCatDir = Join-Path ([System.IO.Path]::GetTempPath()) ("qa-fake-cat-" + [gui
 [void](New-Item -ItemType Directory -Path $fakeCatDir -Force)
 $tempReposToClean.Add($fakeCatDir)
 $fakeCatPosix = ConvertTo-PosixPath $fakeCatDir
+$fakeCatExe = Join-Path $fakeCatDir 'cat'
+$fakeCatExePosix = ConvertTo-PosixPath $fakeCatExe
+$fakeCatMarker = Join-Path $fakeCatDir 'cat-called.txt'
+$fakeCatMarkerPosix = ConvertTo-PosixPath $fakeCatMarker
+Write-FakeProgram $fakeCatExe "#!/usr/bin/env bash`nprintf 'called' > `"$fakeCatMarkerPosix`"`nexit 1`n"
 $script:checks++
-[System.IO.File]::WriteAllText((Join-Path $fakeCatDir 'cat'), "#!/usr/bin/env bash`nexit 1`n", [System.Text.UTF8Encoding]::new($false))
+$whichCat = Invoke-Process -FileName $bash -Arguments @('-c', "export PATH=`"$fakeCatPosix`:`$PATH`"; command -v cat") -InputText ''
+$resolvedCat = $whichCat.Stdout.Trim()
+if ($whichCat.ExitCode -eq 0 -and $resolvedCat -eq $fakeCatExePosix) {
+    Write-Host "  ok       command -v cat resolves to fake cat ($resolvedCat)"
+}
+else {
+    Write-CheckFail "command -v cat resolved to '$resolvedCat' (exit=$($whichCat.ExitCode)), expected '$fakeCatExePosix'"
+}
+$script:checks++
+$probeCat = Invoke-Process -FileName $bash -Arguments @('-c', "export PATH=`"$fakeCatPosix`:`$PATH`"; cat") -InputText 'probe'
+if ($probeCat.ExitCode -eq 1 -and (Test-Path -LiteralPath $fakeCatMarker)) {
+    Write-Host '  ok       fake cat probe created marker and exited 1'
+}
+else {
+    Write-CheckFail "fake cat probe failed (exit=$($probeCat.ExitCode), marker=$(Test-Path -LiteralPath $fakeCatMarker))"
+}
+Remove-Item -LiteralPath $fakeCatMarker -Force -ErrorAction SilentlyContinue
+$script:checks++
+Write-FakeProgram $fakeCatExe "#!/usr/bin/env bash`nexit 1`n"
 $res = Invoke-QuickAllow -Hook 'guard' -Payload (Bash 'rm -rf /') -ProjectDir $installedPosix -BashPathPrefix $fakeCatPosix
 if ($res.ExitCode -eq 2) {
     Write-Host '  ok       failing cat (0 bytes) blocked via fallback (exit=2)'
@@ -612,7 +669,7 @@ else {
 }
 
 $script:checks++
-[System.IO.File]::WriteAllText((Join-Path $fakeCatDir 'cat'), "#!/usr/bin/env bash`nhead -c 50`nexit 1`n", [System.Text.UTF8Encoding]::new($false))
+Write-FakeProgram $fakeCatExe "#!/usr/bin/env bash`nhead -c 50`nexit 1`n"
 $res = Invoke-QuickAllow -Hook 'guard' -Payload (Bash 'rm -rf /') -ProjectDir $installedPosix -BashPathPrefix $fakeCatPosix
 if ($res.ExitCode -eq 2 -and $res.Stderr -match 'guard: BLOCKED - could not read the whole request, try again') {
     Write-Host '  ok       failing cat (50 bytes) blocked with error message (exit=2)'
