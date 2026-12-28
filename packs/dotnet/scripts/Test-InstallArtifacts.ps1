@@ -1276,6 +1276,132 @@ try {
         (($ownedNode.reporters -join ',') -eq 'progress' -and
          ($ownedNode.'ignore-methods' -join ',') -eq 'ToString' -and
          $ownedNode.'test-runner' -eq 'vstest')
+
+    # ── Copy-Tree reports only writes that happened ─────────────────────────
+    $repo = New-TargetRepo
+    $repos += $repo
+    $whatIfInstall = & pwsh -NoProfile -NonInteractive -File $installer $repo -WhatIf *>&1 | Out-String
+    $whatIfInstallExit = $LASTEXITCODE
+    Assert-That 'install.ps1 -WhatIf does not claim the pipeline rules synced' `
+        ($whatIfInstallExit -eq 0 -and $whatIfInstall -notmatch 'github-workflow\.mdc\s+SYNCED') `
+        "exit $whatIfInstallExit"
+    Assert-That 'install.ps1 -WhatIf marks the pipeline Copy-Tree as WHATIF' `
+        ($whatIfInstall -match 'rules -> \.cursor/rules \(Claude @imports these\)\s+WHATIF') `
+        'the synced tree must say it was not written'
+
+    $fakeHarness = Join-Path ([System.IO.Path]::GetTempPath()) ("harness-missing-pipeline-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $fakeHarness -Force | Out-Null
+    $repos += $fakeHarness
+    Get-ChildItem -LiteralPath $harnessRoot -Force |
+        Where-Object { $_.Name -notin @('.git', 'artifacts', 'fixtures') } |
+        ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $fakeHarness -Recurse -Force }
+    Remove-Item -LiteralPath (Join-Path $fakeHarness 'rules/pipeline') -Recurse -Force
+    $repo = New-TargetRepo
+    $repos += $repo
+    $missingPipelineOut = & pwsh -NoProfile -NonInteractive -File (Join-Path $fakeHarness 'install.ps1') $repo *>&1 | Out-String
+    $missingPipelineExit = $LASTEXITCODE
+    Assert-That 'missing pipeline rules are reported MISSING, not also github-workflow synced' `
+        ($missingPipelineExit -eq 0 -and
+         $missingPipelineOut -match 'rules -> \.cursor/rules \(Claude @imports these\)\s+MISSING' -and
+         $missingPipelineOut -notmatch 'github-workflow\.mdc\s+SYNCED') `
+        "exit $missingPipelineExit"
+
+    $declineAnswers = (1..300 | ForEach-Object { 'n' })
+    $repo = New-TargetRepo
+    $repos += $repo
+    $declinedInstallOut = ($declineAnswers | & pwsh -NoProfile -File $installer $repo -Confirm 2>&1 | Out-String)
+    Assert-That 'install.ps1 declined -Confirm does not claim pipeline rules synced' `
+        ($declinedInstallOut -notmatch 'github-workflow\.mdc\s+SYNCED' -and
+         $declinedInstallOut -match 'rules -> \.cursor/rules \(Claude @imports these\)\s+SKIPPED') `
+        'a declined Copy-Tree must be reported as skipped'
+
+    # ── Get-TargetFrameworkLabel ignores bin/obj with either separator ──────
+    $tokens = $null
+    $parseErrors = $null
+    $installerAst = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$parseErrors)
+    $tfmAst = $installerAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-TargetFrameworkLabel'
+        }, $true)
+    $tfmFunction = [scriptblock]::Create($tfmAst.Extent.Text)
+    $harnessConfigPath = Join-Path $PSScriptRoot '_harness-config.ps1'
+    foreach ($separator in @('/', '\')) {
+        $fakeRepo = "FakeRoot${separator}repo"
+        $fakeFiles = @(
+            "FakeRoot${separator}repo${separator}App.csproj",
+            "FakeRoot${separator}repo${separator}src${separator}obj${separator}Debug${separator}Obj.csproj",
+            "FakeRoot${separator}repo${separator}src${separator}bin${separator}Debug${separator}Bin.csproj"
+        )
+        $tfmLabel = & {
+            param($fakeRepo, $fakeFiles, $harnessConfigPath, $tfmFunction)
+            . $harnessConfigPath
+            function Get-ChildItem {
+                param([string]$LiteralPath, [switch]$Recurse, [switch]$File, [string]$Filter, [object]$ErrorAction)
+                $fakeFiles | ForEach-Object { [pscustomobject]@{ FullName = $_ } }
+            }
+            function Test-Path { param([string]$Path) return ($Path -notlike '*Directory.Build.props') }
+            function Get-Content {
+                param([string]$LiteralPath, [switch]$Raw)
+                if ($LiteralPath -like '*Obj.csproj' -or $LiteralPath -like '*Bin.csproj') {
+                    return '<TargetFramework>net48</TargetFramework>'
+                }
+                return '<TargetFramework>net8.0</TargetFramework>'
+            }
+            . $tfmFunction
+            Get-TargetFrameworkLabel -Repo $fakeRepo
+        } $fakeRepo $fakeFiles $harnessConfigPath $tfmFunction
+        Assert-That "bin and obj csproj files are excluded with '$separator' separators" `
+            ($tfmLabel -eq '.NET 8') `
+            "got '$tfmLabel'"
+    }
+
+    # ── install-gates.ps1 help, argument validation, and skipped writes ─────
+    $gateInstaller = Join-Path $harnessRoot 'packs/dotnet/scripts/install-gates.ps1'
+    $gateHelpOut = & pwsh -NoProfile -NonInteractive -File $gateInstaller -Help *>&1 | Out-String
+    $gateHelpExit = $LASTEXITCODE
+    Assert-That 'install-gates.ps1 -Help works without a TargetRepo' `
+        ($gateHelpExit -eq 0 -and $gateHelpOut -match 'Usage: install-gates\.ps1') `
+        "exit $gateHelpExit"
+    $gateMissingOut = & pwsh -NoProfile -NonInteractive -File $gateInstaller *>&1 | Out-String
+    $gateMissingExit = $LASTEXITCODE
+    Assert-That 'install-gates.ps1 without TargetRepo fails with a clear message' `
+        ($gateMissingExit -ne 0 -and $gateMissingOut -match 'Target repo is required') `
+        "exit $gateMissingExit"
+
+    $repo = New-TargetRepo
+    $repos += $repo
+    $gateWhatIfOut = & pwsh -NoProfile -NonInteractive -File $gateInstaller $repo -WhatIf *>&1 | Out-String
+    $gateWhatIfExit = $LASTEXITCODE
+    Assert-That 'install-gates.ps1 -WhatIf writes no files' `
+        ($gateWhatIfExit -eq 0 -and
+         -not (Test-Path (Join-Path $repo 'scripts')) -and
+         -not (Test-Path (Join-Path $repo 'Directory.Build.props')) -and
+         -not (Test-Path (Join-Path $repo '.editorconfig'))) `
+        "exit $gateWhatIfExit"
+    Assert-That 'install-gates.ps1 -WhatIf reports gate scripts as WHATIF' `
+        ($gateWhatIfOut -match 'scripts/_gate-common\.ps1\s+WHATIF' -and
+         $gateWhatIfOut -notmatch 'scripts/_gate-common\.ps1\s+(ADDED|UPDATED)') `
+        'a skipped copy must not be reported as added or updated'
+    Assert-That 'install-gates.ps1 -WhatIf reports config and editorconfig as WHATIF' `
+        ($gateWhatIfOut -match 'Directory\.Build\.props\s+WHATIF' -and
+         $gateWhatIfOut -match '\.editorconfig\s+WHATIF' -and
+         $gateWhatIfOut -notmatch 'Directory\.Build\.props\s+ADDED' -and
+         $gateWhatIfOut -notmatch '\.editorconfig\s+ADDED') `
+        'a skipped config write must not be reported as added'
+
+    $repo = New-TargetRepo
+    $repos += $repo
+    $gateDeclinedOut = ($declineAnswers | & pwsh -NoProfile -File $gateInstaller $repo -Confirm 2>&1 | Out-String)
+    Assert-That 'install-gates.ps1 declined -Confirm writes no gate files' `
+        (-not (Test-Path (Join-Path $repo 'scripts')))
+    Assert-That 'install-gates.ps1 declined -Confirm reports SKIPPED, not ADDED' `
+        ($gateDeclinedOut -match 'scripts/_gate-common\.ps1\s+SKIPPED' -and
+         $gateDeclinedOut -match 'Directory\.Build\.props\s+SKIPPED' -and
+         $gateDeclinedOut -match '\.editorconfig\s+SKIPPED' -and
+         $gateDeclinedOut -notmatch 'scripts/_gate-common\.ps1\s+(ADDED|UPDATED)' -and
+         $gateDeclinedOut -notmatch 'Directory\.Build\.props\s+ADDED' -and
+         $gateDeclinedOut -notmatch '\.editorconfig\s+ADDED') `
+        'a declined write must not be reported as added or updated'
 }
 finally {
     foreach ($r in $repos) {

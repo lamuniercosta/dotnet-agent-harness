@@ -14,7 +14,7 @@
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [Parameter(Mandatory = $true, Position = 0)]
+    [Parameter(Position = 0)]
     [string]$TargetRepo,
     [switch]$Help
 )
@@ -54,6 +54,10 @@ Copied into <target-repo>:
 $srcScripts = $PSScriptRoot
 # Templates are a sibling of scripts/ inside the pack, not a child of it.
 $srcTemplates = Join-Path (Split-Path $srcScripts -Parent) 'templates'
+
+if (-not $TargetRepo) {
+    throw "Target repo is required: install-gates.ps1 <target-repo>"
+}
 
 if (-not (Test-Path $TargetRepo)) {
     throw "Target repo not found: $TargetRepo"
@@ -108,8 +112,14 @@ foreach ($name in $gateScripts) {
     $existed = Test-Path $dest
     if ($PSCmdlet.ShouldProcess($dest, 'copy gate script')) {
         Copy-Item $src $dest -Force
+        Add-Result "scripts/$name" $(if ($existed) { 'UPDATED' } else { 'ADDED' })
     }
-    Add-Result "scripts/$name" $(if ($existed) { 'UPDATED' } else { 'ADDED' })
+    elseif ($WhatIfPreference) {
+        Add-Result "scripts/$name" 'WHATIF' 'dry run - no write'
+    }
+    else {
+        Add-Result "scripts/$name" 'SKIPPED' 'declined'
+    }
 }
 
 # ── Config files: never clobber ──────────────────────────────────────────────
@@ -138,8 +148,14 @@ foreach ($cfg in $configs) {
 
     if ($PSCmdlet.ShouldProcess($dest, 'add config')) {
         Copy-Item $src $dest -Force
+        Add-Result $cfg.Dest 'ADDED'
     }
-    Add-Result $cfg.Dest 'ADDED'
+    elseif ($WhatIfPreference) {
+        Add-Result $cfg.Dest 'WHATIF' 'dry run - no write'
+    }
+    else {
+        Add-Result $cfg.Dest 'SKIPPED' 'declined'
+    }
 }
 
 # ── .editorconfig: append the gate section if not already present ────────────
@@ -150,8 +166,14 @@ if (-not (Test-Path $editorConfig)) {
     if ($PSCmdlet.ShouldProcess($editorConfig, 'create with gate section')) {
         "root = true`r`n" | Set-Content $editorConfig -Encoding UTF8
         Add-Content $editorConfig $gateBlock -Encoding UTF8
+        Add-Result '.editorconfig' 'ADDED'
     }
-    Add-Result '.editorconfig' 'ADDED'
+    elseif ($WhatIfPreference) {
+        Add-Result '.editorconfig' 'WHATIF' 'dry run - no write'
+    }
+    else {
+        Add-Result '.editorconfig' 'SKIPPED' 'declined'
+    }
 }
 elseif ((Get-Content $editorConfig -Raw) -match 'dotnet_diagnostic\.CA1502\.severity') {
     Add-Result '.editorconfig' 'SKIPPED' 'gate section already present'
@@ -159,8 +181,14 @@ elseif ((Get-Content $editorConfig -Raw) -match 'dotnet_diagnostic\.CA1502\.seve
 else {
     if ($PSCmdlet.ShouldProcess($editorConfig, 'append gate section')) {
         Add-Content $editorConfig "`r`n$gateBlock" -Encoding UTF8
+        Add-Result '.editorconfig' 'APPENDED'
     }
-    Add-Result '.editorconfig' 'APPENDED'
+    elseif ($WhatIfPreference) {
+        Add-Result '.editorconfig' 'WHATIF' 'dry run - no write'
+    }
+    else {
+        Add-Result '.editorconfig' 'SKIPPED' 'declined'
+    }
 }
 
 # ── Report ───────────────────────────────────────────────────────────────────

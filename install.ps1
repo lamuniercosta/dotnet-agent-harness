@@ -157,9 +157,15 @@ function Copy-Tree {
                 New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
                 Copy-Item $_.FullName $target -Force
             }
+        $count = @(Get-ChildItem $Source -Recurse -File -Force).Count
+        Add-Result $Label 'SYNCED' "$count files"
     }
-    $count = @(Get-ChildItem $Source -Recurse -File -Force).Count
-    Add-Result $Label 'SYNCED' "$count files"
+    elseif ($WhatIfPreference) {
+        Add-Result $Label 'WHATIF' 'dry run - no write'
+    }
+    else {
+        Add-Result $Label 'SKIPPED' 'declined'
+    }
 }
 
 function Write-InstallWarning {
@@ -817,7 +823,9 @@ if ($Platform -in @('codex', 'all')) {
 }
 
 Copy-Tree (Join-Path $harnessRoot 'rules/pipeline') (Join-Path $TargetRepo '.cursor/rules') 'rules -> .cursor/rules (Claude @imports these)'
-Add-Result 'github-workflow.mdc' 'SYNCED' 'pipeline rules'
+if ($results[-1].Status -eq 'SYNCED') {
+    Add-Result 'github-workflow.mdc' 'SYNCED' 'pipeline rules'
+}
 
 # Scoped pipeline rules (alwaysApply: false) also reach Claude Code through
 # .claude/rules/pipeline/, the same dual-directory model as vendor rules.
@@ -1292,7 +1300,7 @@ function Get-TargetFrameworkLabel {
 
     $files = @(Join-Path $Repo 'Directory.Build.props') +
              @(Get-ChildItem -LiteralPath $Repo -Recurse -File -Filter *.csproj -ErrorAction SilentlyContinue |
-                 Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' } |
+                 Where-Object { -not (Test-HarnessExcludedPath -Path $_.FullName -RepoRoot $Repo) } |
                  Select-Object -ExpandProperty FullName)
 
     $found = @()
