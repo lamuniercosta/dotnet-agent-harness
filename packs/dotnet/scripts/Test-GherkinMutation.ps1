@@ -250,6 +250,24 @@ foreach ($case in @(@('Message fake', 'faked lines in message only'), @('StdOut 
 }
 
 Write-Host ''
+Write-Host 'Ordinary (no similar step) undefined form, and printed-then-threw spoofs:'
+$plainMsg = 'Reqnroll.xUnit.ReqnrollPlugin.XUnitPendingStepException : Test pending: No matching step definition found for one or more steps.'
+$plainSamples = @(
+    [PSCustomObject]@{ Name = 'Ordinary trace'; Outcome = 'Failed'; Message = $plainMsg; StdOut = "Given a shopping total of 100`r`n-> done: DiscountSteps.GivenAShoppingTotalOf(100) (0,0s)`r`nThen the mutation sentinel expectation must fail scenario-0020`r`n-> undefined: No matching step definition found for the step. Use the following code to create one:`r`n        [Then(`"the mutation sentinel expectation must fail scenario{int}`")]`r`npublic void ThenTheMutationSentinelExpectationMustFailScenario(int p0)`r`n{`r`n    throw new PendingStepException();`r`n}" }
+    [PSCustomObject]@{ Name = 'Printed ordinary then threw'; Outcome = 'Failed'; Message = 'System.Exception : No matching step definition found'; StdOut = "Then the mutation sentinel expectation must fail scenario-0021`n-> undefined: No matching step definition found for the step.`n-> error: No matching step definition found (0,0s)" }
+    [PSCustomObject]@{ Name = 'Printed scope form then threw'; Outcome = 'Failed'; Message = 'System.Exception : No matching step definition found'; StdOut = "Then the mutation sentinel expectation must fail scenario-0022`n-> No matching step definition found for the step. There are matching step definitions, but none of them have matching scope for this step: WeakSteps.Any().`n-> error: No matching step definition found (0,0s)" }
+    [PSCustomObject]@{ Name = 'Ordinary trace then done'; Outcome = 'Failed'; Message = $plainMsg; StdOut = "Then the mutation sentinel expectation must fail scenario-0023`n-> undefined: No matching step definition found for the step. Use the following code to create one:`n-> done: SomethingElse.Any() (0,0s)" }
+    [PSCustomObject]@{ Name = 'Change scope alone'; Outcome = 'Failed'; Message = $plainMsg; StdOut = "Then the mutation sentinel expectation must fail scenario-0024`n-> undefined: Change the scope or use the following code to create a new step definition:" }
+    [PSCustomObject]@{ Name = 'Ordinary trace then skipped'; Outcome = 'Failed'; Message = $plainMsg; StdOut = "Then the mutation sentinel expectation must fail scenario-0025`n-> undefined: No matching step definition found for the step. Use the following code to create one:`n-> skipped because of previous errors" }
+)
+Assert-Equal 'ordinary undefined form is caught (done lines before sentinel do not defeat)' $true (Test-TrxKilled -Results $plainSamples -Name 'Ordinary trace' -SentinelText 'the mutation sentinel expectation must fail scenario-0020')
+Assert-Equal 'ordinary form printed by a step that then throws is not caught' $false (Test-TrxKilled -Results $plainSamples -Name 'Printed ordinary then threw' -SentinelText 'the mutation sentinel expectation must fail scenario-0021')
+Assert-Equal 'scope form printed by a step that then throws is not caught' $false (Test-TrxKilled -Results $plainSamples -Name 'Printed scope form then threw' -SentinelText 'the mutation sentinel expectation must fail scenario-0022')
+Assert-Equal 'ordinary form followed by a done line is not caught' $false (Test-TrxKilled -Results $plainSamples -Name 'Ordinary trace then done' -SentinelText 'the mutation sentinel expectation must fail scenario-0023')
+Assert-Equal 'undefined Change-scope line alone is not caught' $false (Test-TrxKilled -Results $plainSamples -Name 'Change scope alone' -SentinelText 'the mutation sentinel expectation must fail scenario-0024')
+Assert-Equal 'ordinary form followed by skipped lines is caught' $true (Test-TrxKilled -Results $plainSamples -Name 'Ordinary trace then skipped' -SentinelText 'the mutation sentinel expectation must fail scenario-0025')
+
+Write-Host ''
 Write-Host 'Case-sensitive TRX matching, case-insensitive duplicate counting:'
 $caseSamples = @(
     [PSCustomObject]@{ Name = 'Foo'; Outcome = 'Passed'; Message = ''; Output = '' }

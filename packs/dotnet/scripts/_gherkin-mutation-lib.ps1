@@ -257,7 +257,16 @@ function Test-TrxKilled {
        only the undefined marker step proves the kill; a sentinel line followed
        by '-> skipped ...', '-> done: ...', '-> error:', anything else, or no
        trace line at all goes to the one-by-one path. Ordinal compare;
-       CRLF and LF handled by splitting on either. #>
+       CRLF and LF handled by splitting on either.
+       The accepted trace line directly after the sentinel is either real form
+       Reqnroll prints for an undefined step, compared case-sensitively from
+       the start of the line: '-> No matching step definition found' (a similar
+       step exists in another scope) or '-> undefined: No matching step
+       definition found' (no similar step exists). A step can print such a line
+       itself and then throw, so any later '-> error:' or '-> done:' line in
+       the same StdOut also defeats the proof; a genuine undefined step never
+       has one (the sentinel replaces a Then; later steps print as skipped).
+       Anything else goes to the one-by-one path. #>
     param(
         $Results,
         [string]$Name,
@@ -273,9 +282,18 @@ function Test-TrxKilled {
             if ($lines[$i].Trim() -cne "Then $SentinelText") { continue }
             if ($i + 1 -ge $lines.Count) { continue }
             $trace = $lines[$i + 1]
-            if ($trace.StartsWith('-> No matching step definition found', [StringComparison]::Ordinal)) {
-                return $true
+            $isUndefinedTrace = $trace.StartsWith('-> No matching step definition found', [StringComparison]::Ordinal) -or
+                $trace.StartsWith('-> undefined: No matching step definition found', [StringComparison]::Ordinal)
+            if (-not $isUndefinedTrace) { continue }
+            $defeated = $false
+            for ($j = $i + 1; $j -lt $lines.Count; $j++) {
+                if ($lines[$j].StartsWith('-> error:', [StringComparison]::Ordinal) -or
+                    $lines[$j].StartsWith('-> done:', [StringComparison]::Ordinal)) {
+                    $defeated = $true
+                    break
+                }
             }
+            if (-not $defeated) { return $true }
         }
     }
 
