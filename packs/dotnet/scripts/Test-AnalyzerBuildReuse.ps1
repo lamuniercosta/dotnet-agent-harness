@@ -727,7 +727,11 @@ function global:git {
 & '$scriptPath22' -Files 'A/Mixed.cs'
 exit `$LASTEXITCODE
 "@
-        $null = & pwsh -NoProfile -WindowStyle Hidden -Command $cmd22 2>&1 | Out-String
+        $pwshArgs22 = @('-NoProfile')
+        if ($IsWindows) { $pwshArgs22 += @('-WindowStyle', 'Hidden') }
+        $pwshArgs22 += @('-Command', $cmd22)
+        $r22aOut = & pwsh @pwshArgs22 2>&1 | Out-String
+        $r22aExit = $LASTEXITCODE
     }
     finally {
         [Environment]::SetEnvironmentVariable('HARNESS_REPO_ROOT', $prevRepo22)
@@ -735,6 +739,9 @@ exit `$LASTEXITCODE
         [Environment]::SetEnvironmentVariable('HARNESS_REUSE_REAL_GIT', $prevRealGit22)
         [Environment]::SetEnvironmentVariable('HARNESS_REUSE_GIT_LOG', $prevGitLog22)
     }
+    Assert-That 'many untracked/ignored files - priming run built' `
+        ((Get-BuildCount $r22aOut) -eq 1) `
+        "exit $r22aExit; builds=$(Get-BuildCount $r22aOut); output: $($r22aOut.Trim())"
     Assert-CacheExists 'many untracked/ignored files' $cachePath22
     $hashCalls22 = if (Test-Path -LiteralPath $gitLog22) {
         @(Get-Content -LiteralPath $gitLog22 | Where-Object { $_ -eq 'hash-object' }).Count
@@ -772,13 +779,29 @@ exit `$LASTEXITCODE
 
     # A file that cannot be read gives no reuse.
     $lockedFile22 = Join-Path $untrackedDir22 'u04.txt'
-    $lockStream22 = [System.IO.File]::Open($lockedFile22, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $lockStream22 = $null
     try {
+        if ($IsWindows) {
+            $lockStream22 = [System.IO.File]::Open($lockedFile22, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        }
+        else {
+            & chmod 000 $lockedFile22
+        }
+        $probeOut22 = & git hash-object $lockedFile22 2>&1 | Out-String
+        $probeExit22 = $LASTEXITCODE
+        Assert-That 'unreadable file really cannot be read by git hash-object' `
+            ($probeExit22 -ne 0) `
+            "expected git hash-object to fail, got exit $probeExit22; output: $($probeOut22.Trim())"
         $rLocked22 = Invoke-Gate -Repo $caseRepo22 -Script $roslyn -GateArgs $mixedArgs
         Assert-Built 'unreadable file gives no reuse' $rLocked22
     }
     finally {
-        $lockStream22.Dispose()
+        if ($null -ne $lockStream22) {
+            $lockStream22.Dispose()
+        }
+        elseif (-not $IsWindows) {
+            & chmod 644 $lockedFile22
+        }
     }
     }
 }
