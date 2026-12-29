@@ -179,7 +179,7 @@ function Get-ScenarioNameCounts {
 
 function Read-TrxResults {
     <# Reads UnitTestResult elements from a TRX file as Name/Outcome/Message/
-       Output objects. Returns $null when the file is missing or unreadable -
+       StdOut/Output objects (StdOut is Output/StdOut only). Returns $null when the file is missing, empty or unreadable -
        the caller must treat that as "no evidence", never as a pass. Element
        lookup by local-name so the TRX default namespace does not matter. #>
     param([string]$Path)
@@ -187,22 +187,26 @@ function Read-TrxResults {
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
 
     try {
-        $xml = [xml](Get-Content -LiteralPath $Path -Raw)
+        $raw = Get-Content -LiteralPath $Path -Raw
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+        $xml = [xml]$raw
     }
     catch {
         return $null
     }
-
     $results = @()
     foreach ($node in @($xml.SelectNodes("//*[local-name()='UnitTestResult']"))) {
         $messageNode = $node.SelectSingleNode("*[local-name()='Output']/*[local-name()='ErrorInfo']/*[local-name()='Message']")
         $message = if ($messageNode) { $messageNode.InnerText } else { '' }
+        $stdOutNode = $node.SelectSingleNode("*[local-name()='Output']/*[local-name()='StdOut']")
+        $stdOut = if ($stdOutNode) { $stdOutNode.InnerText } else { '' }
         $outputNode = $node.SelectSingleNode("*[local-name()='Output']")
         $output = if ($outputNode) { $outputNode.InnerText } else { '' }
         $results += [PSCustomObject]@{
             Name    = $node.GetAttribute('testName')
             Outcome = $node.GetAttribute('outcome')
             Message = $message
+            StdOut  = $stdOut
             Output  = $output
         }
     }
@@ -242,11 +246,10 @@ function Test-TrxBaselinePassed {
 function Test-TrxKilled {
     <# Killed in the batch only with proof: a Failed result for this scenario
        where BOTH evidence lines agree the sentinel step itself was undefined:
-       the line holding this scenario's sentinel step text is directly followed
-       by Reqnroll's undefined trace line for that step ('-> No matching step
-       definition found'), AND the failure message (ErrorInfo/Message, not the
-       output) contains 'No matching step definition found'. Either line alone
-       is not proof: a binding that accepts any text can throw ('-> error:')
+       in StdOut only, exactly one whole trimmed line 'Then <sentinel text>'
+       is directly followed by that trace, AND the failure message contains
+       'No matching step definition found'. A faked exception repeats it. Either
+       line alone is not proof: a binding that accepts any text can throw ('-> error:')
        only because another scenario in the same batch failed earlier, and an
        ignored undefined step can leave the undefined trace in the output while
        the failure message is a hook that threw because an earlier scenario
@@ -264,10 +267,10 @@ function Test-TrxKilled {
     foreach ($result in @(Get-TrxResultsForScenario -Results $Results -Name $Name)) {
         if ($result.Outcome -ne 'Failed') { continue }
         if ($result.Message.IndexOf('No matching step definition found', [StringComparison]::Ordinal) -lt 0) { continue }
-        $text = "$($result.Message)`n$($result.Output)"
-        $lines = @($text -split "`r`n|`n|`r")
+        $lines = @([string]$result.StdOut -split "`r`n|`n|`r")
+        if (@($lines | Where-Object { $_.Trim() -ceq "Then $SentinelText" }).Count -ne 1) { continue }
         for ($i = 0; $i -lt $lines.Count; $i++) {
-            if ($lines[$i].IndexOf($SentinelText, [StringComparison]::Ordinal) -lt 0) { continue }
+            if ($lines[$i].Trim() -cne "Then $SentinelText") { continue }
             if ($i + 1 -ge $lines.Count) { continue }
             $trace = $lines[$i + 1]
             if ($trace.StartsWith('-> No matching step definition found', [StringComparison]::Ordinal)) {

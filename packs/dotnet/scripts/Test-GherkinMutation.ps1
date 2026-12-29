@@ -190,7 +190,7 @@ Write-Host 'TRX reading and matching:'
 $samples = @(
     [PSCustomObject]@{ Name = 'Foo'; Outcome = 'Passed'; Message = ''; Output = '' }
     [PSCustomObject]@{ Name = 'Foo bar'; Outcome = 'Passed'; Message = ''; Output = '' }
-    [PSCustomObject]@{ Name = 'Killed scenario'; Outcome = 'Failed'; Message = 'Reqnroll.xUnit.ReqnrollPlugin.XUnitPendingStepException : Test pending: No matching step definition found for one or more steps.'; Output = "Then the mutation sentinel expectation must fail scenario-0003`r`n-> No matching step definition found for the step. There are matching step definitions, but none of them have matching scope for this step: WeakSteps.Any().`r`n-> undefined: Change the scope or use the following code to create a new step definition:" }
+    [PSCustomObject]@{ Name = 'Killed scenario'; Outcome = 'Failed'; Message = 'Reqnroll.xUnit.ReqnrollPlugin.XUnitPendingStepException : Test pending: No matching step definition found for one or more steps.'; StdOut = "Then the mutation sentinel expectation must fail scenario-0003`r`n-> No matching step definition found for the step. There are matching step definitions, but none of them have matching scope for this step: WeakSteps.Any().`r`n-> undefined: Change the scope or use the following code to create a new step definition:" }
     [PSCustomObject]@{ Name = 'Other failure'; Outcome = 'Failed'; Message = 'Assert.Equal failed'; Output = 'the mutation sentinel expectation must fail scenario-0004' }
     [PSCustomObject]@{ Name = 'Outline scenario(total: 100)'; Outcome = 'Failed'; Message = 'System.InvalidOperationException : throwing then binding always fails'; Output = "Then the mutation sentinel expectation must fail scenario-0005`n-> error: throwing then binding always fails (0,0s)" }
 )
@@ -221,7 +221,7 @@ Assert-Equal 'Passed with sentinel text is not killed' $false (Test-TrxKilled -R
 Write-Host ''
 Write-Host 'Trace-line proof (real Reqnroll trace text):'
 $traceSamples = @(
-    [PSCustomObject]@{ Name = 'Undefined trace'; Outcome = 'Failed'; Message = 'Reqnroll.xUnit.ReqnrollPlugin.XUnitPendingStepException : Test pending: No matching step definition found for one or more steps.'; Output = "Then the mutation sentinel expectation must fail scenario-0010`r`n-> No matching step definition found for the step. There are matching step definitions, but none of them have matching scope for this step: WeakSteps.Any().`r`n-> undefined: Change the scope or use the following code to create a new step definition:" }
+    [PSCustomObject]@{ Name = 'Undefined trace'; Outcome = 'Failed'; Message = 'Reqnroll.xUnit.ReqnrollPlugin.XUnitPendingStepException : Test pending: No matching step definition found for one or more steps.'; StdOut = "Then the mutation sentinel expectation must fail scenario-0010`r`n-> No matching step definition found for the step. There are matching step definitions, but none of them have matching scope for this step: WeakSteps.Any().`r`n-> undefined: Change the scope or use the following code to create a new step definition:" }
     [PSCustomObject]@{ Name = 'Error trace'; Outcome = 'Failed'; Message = 'System.InvalidOperationException : throwing then binding always fails'; Output = "Then the mutation sentinel expectation must fail scenario-0011`n-> error: throwing then binding always fails (0,0s)" }
     [PSCustomObject]@{ Name = 'Skipped trace'; Outcome = 'Failed'; Message = 'System.InvalidOperationException : before-hook fails because an earlier scenario failed'; Output = "Then the mutation sentinel expectation must fail scenario-0012`r`n-> skipped because of previous errors" }
     [PSCustomObject]@{ Name = 'Done trace'; Outcome = 'Failed'; Message = 'System.InvalidOperationException : after hook fails after steps completed'; Output = "Then the mutation sentinel expectation must fail scenario-0013`n-> done: WeakSteps.Any(`"the mutation sent...`") (0,0s)System.InvalidOperationException : after hook fails after steps completed" }
@@ -234,6 +234,20 @@ Assert-Equal 'skipped trace is not caught' $false (Test-TrxKilled -Results $trac
 Assert-Equal 'done trace with later hook failure is not caught' $false (Test-TrxKilled -Results $traceSamples -Name 'Done trace' -SentinelText 'the mutation sentinel expectation must fail scenario-0013')
 Assert-Equal 'sentinel only in message without trace line is not caught' $false (Test-TrxKilled -Results $traceSamples -Name 'Message only' -SentinelText 'the mutation sentinel expectation must fail scenario-0014')
 Assert-Equal 'undefined trace with another message is not caught' $false (Test-TrxKilled -Results $traceSamples -Name 'Undefined trace wrong message' -SentinelText 'the mutation sentinel expectation must fail scenario-0015')
+
+Write-Host ''
+Write-Host 'Faked trace text is not proof (case 14b shapes):'
+$spoofMsg = "System.Exception : No matching step definition found`nThen SENTINEL`n-> No matching step definition found"
+$spoof = @(
+    [PSCustomObject]@{ Name = 'Message fake'; Outcome = 'Failed'; Message = $spoofMsg; StdOut = "Then SENTINEL`n-> error: No matching step definition found (0,0s)" }
+    [PSCustomObject]@{ Name = 'StdOut fake after error'; Outcome = 'Failed'; Message = $spoofMsg; StdOut = "Then SENTINEL`n-> error: No matching step definition found`nThen SENTINEL`n-> No matching step definition found" }
+    [PSCustomObject]@{ Name = 'Printed twice'; Outcome = 'Failed'; Message = 'Test pending: No matching step definition found'; StdOut = "Then SENTINEL`n-> No matching step definition found for the step.`nThen SENTINEL`n-> No matching step definition found for the step." }
+    [PSCustomObject]@{ Name = 'Snippet only'; Outcome = 'Failed'; Message = 'Test pending: No matching step definition found'; StdOut = "Then something else`n-> undefined: Change the scope or use the following code to create a new step definition:`n[Then(`"SENTINEL`")]`n-> No matching step definition found" }
+    [PSCustomObject]@{ Name = 'No StdOut'; Outcome = 'Failed'; Message = 'Test pending: No matching step definition found'; StdOut = '' }
+)
+foreach ($case in @(@('Message fake', 'faked lines in message only'), @('StdOut fake after error', 'faked lines in message and StdOut after error'), @('Printed twice', 'sentinel printed twice'), @('Snippet only', 'sentinel only in code snippet'), @('No StdOut', 'no StdOut'))) {
+    Assert-Equal "$($case[1]) is not caught" $false (Test-TrxKilled -Results $spoof -Name $case[0] -SentinelText 'SENTINEL')
+}
 
 Write-Host ''
 Write-Host 'Case-sensitive TRX matching, case-insensitive duplicate counting:'
@@ -262,16 +276,18 @@ try {
 <TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
   <Results>
     <UnitTestResult testName="Foo" outcome="Passed"><Output><StdOut>ok</StdOut></Output></UnitTestResult>
-    <UnitTestResult testName="Killed scenario" outcome="Failed"><Output><ErrorInfo><Message>missing the mutation sentinel expectation must fail scenario-0003</Message></ErrorInfo></Output></UnitTestResult>
+    <UnitTestResult testName="Killed scenario" outcome="Failed"><Output><ErrorInfo><Message>Reqnroll.xUnit.ReqnrollPlugin.XUnitPendingStepException : Test pending: No matching step definition found for one or more steps.</Message></ErrorInfo><StdOut>Then the mutation sentinel expectation must fail scenario-0003&#10;-> No matching step definition found for the step. There are matching step definitions, but none of them have matching scope for this step: WeakSteps.Any().&#10;-> undefined: Change the scope or use the following code to create a new step definition:</StdOut></Output></UnitTestResult>
   </Results>
 </TestRun>
 '@ | Set-Content -LiteralPath $trxPath -Encoding UTF8
     $read = @(Read-TrxResults -Path $trxPath)
     Assert-Equal 'TRX results read' 2 $read.Count
     Assert-Equal 'TRX first name' 'Foo' $read[0].Name
-    Assert-Equal 'TRX message read' 'missing the mutation sentinel expectation must fail scenario-0003' $read[1].Message
-    $badPath = Join-Path $trxDir 'bad.trx'
-    Set-Content -LiteralPath $badPath -Value 'this is not xml' -Encoding UTF8
+    Assert-Equal 'TRX message read' 'Reqnroll.xUnit.ReqnrollPlugin.XUnitPendingStepException : Test pending: No matching step definition found for one or more steps.' $read[1].Message
+    Assert-Equal 'real TRX result is proven killed' $true (Test-TrxKilled -Results $read -Name 'Killed scenario' -SentinelText 'the mutation sentinel expectation must fail scenario-0003')
+    $emptyPath = Join-Path $trxDir 'empty.trx'; Set-Content -LiteralPath $emptyPath -Value '' -NoNewline -Encoding UTF8; Assert-Equal 'empty TRX reads as null' $true ($null -eq (Read-TrxResults -Path $emptyPath))
+    $whitePath = Join-Path $trxDir 'white.trx'; Set-Content -LiteralPath $whitePath -Value "  `r`n " -NoNewline -Encoding UTF8; Assert-Equal 'white-space TRX reads as null' $true ($null -eq (Read-TrxResults -Path $whitePath))
+    $badPath = Join-Path $trxDir 'bad.trx'; Set-Content -LiteralPath $badPath -Value 'this is not xml' -Encoding UTF8
     Assert-Equal 'unreadable TRX reads as null' $true ($null -eq (Read-TrxResults -Path $badPath))
     Assert-Equal 'missing TRX reads as null' $true ($null -eq (Read-TrxResults -Path (Join-Path $trxDir 'absent.trx')))
 }
