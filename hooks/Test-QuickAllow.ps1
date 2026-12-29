@@ -832,6 +832,393 @@ else {
     }
 }
 
+Write-Host ''
+Write-Host 'Verifying drift check (every block rule in guard.ps1 has a blocked example):'
+$guardSource = [System.IO.File]::ReadAllText($guard)
+
+function Get-BlockLiteral {
+    param($Node)
+    if ($null -eq $Node) { return $null }
+    if ($Node -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return $Node.Value }
+    if ($Node -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+        $text = $Node.Extent.Text
+        if ($text.Length -ge 2) { $text = $text.Substring(1, $text.Length - 2) }
+        if ($text -match '\$\(') { return $null }
+        $text = [regex]::Replace($text, '(?<!\()\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?!\))', {
+            param($m)
+            '($' + $(if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }) + ')'
+        })
+        return $text
+    }
+    return $null
+}
+
+function Get-EnclosingFunctionName {
+    param($Node)
+    $cur = $Node
+    while ($null -ne $cur) {
+        if ($cur -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $cur.Name }
+        $cur = $cur.Parent
+    }
+    return $null
+}
+
+function Get-FirstExprLiteral {
+    param($Expr)
+    if ($null -eq $Expr) { return $null }
+    if ($Expr -is [System.Management.Automation.Language.CommandExpressionAst]) {
+        return (Get-FirstExprLiteral $Expr.Expression)
+    }
+    if ($Expr -is [System.Management.Automation.Language.CommandAst]) {
+        if ($Expr.CommandElements.Count -ne 1) { return $null }
+        return (Get-BlockLiteral $Expr.CommandElements[0])
+    }
+    if ($Expr -is [System.Management.Automation.Language.PipelineAst]) {
+        if ($null -eq $Expr.PipelineElements -or $Expr.PipelineElements.Count -lt 1) { return $null }
+        return (Get-FirstExprLiteral $Expr.PipelineElements[0])
+    }
+    return (Get-BlockLiteral $Expr)
+}
+
+function Get-ExprVariableName {
+    param($Expr)
+    if ($null -eq $Expr) { return $null }
+    if ($Expr -is [System.Management.Automation.Language.CommandExpressionAst]) { return (Get-ExprVariableName $Expr.Expression) }
+    if ($Expr -is [System.Management.Automation.Language.CommandAst] -and $Expr.CommandElements.Count -eq 1) { return (Get-ExprVariableName $Expr.CommandElements[0]) }
+    if ($Expr -is [System.Management.Automation.Language.VariableExpressionAst]) { return $Expr.VariablePath.UserPath }
+    return $null
+}
+
+$guardTokens = $null
+$guardParseErrors = $null
+$guardAst = [System.Management.Automation.Language.Parser]::ParseInput($guardSource, [ref]$guardTokens, [ref]$guardParseErrors)
+$script:checks++
+if ($guardParseErrors.Count -gt 0) {
+    Write-CheckFail "guard.ps1 did not parse: $($guardParseErrors[0].Message) (line $($guardParseErrors[0].Extent.StartLineNumber))"
+}
+$discoveredRules = [System.Collections.Generic.List[string]]::new()
+$blockPlaceCount = 0
+$unresolvedBlockPlaces = [System.Collections.Generic.List[string]]::new()
+$pendingDenyVars = [System.Collections.Generic.List[object]]::new()
+$varLiteralAssign = @{}
+$varCallAssign = @{}
+$funcReturnLiterals = @{}
+$allGuardNodes = @($guardAst.FindAll({ param($n) $true }, $true))
+foreach ($node in $allGuardNodes) {
+    if ($node -is [System.Management.Automation.Language.AssignmentStatementAst]) {
+        $lhs = $node.Left
+        if ($lhs -is [System.Management.Automation.Language.VariableExpressionAst]) {
+            $varName = $lhs.VariablePath.UserPath
+            $rhsLit = Get-FirstExprLiteral $node.Right
+            if ($null -ne $rhsLit) { $varLiteralAssign[$varName] = $rhsLit }
+            $rhsCmd = $null
+            if ($node.Right -is [System.Management.Automation.Language.CommandAst]) { $rhsCmd = $node.Right }
+            elseif ($node.Right -is [System.Management.Automation.Language.PipelineAst] -and $node.Right.PipelineElements.Count -ge 1 -and $node.Right.PipelineElements[0] -is [System.Management.Automation.Language.CommandAst]) { $rhsCmd = $node.Right.PipelineElements[0] }
+            if ($null -ne $rhsCmd -and $rhsCmd.CommandElements.Count -ge 1 -and $rhsCmd.CommandElements[0] -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                $varCallAssign[$varName] = $rhsCmd.CommandElements[0].Value
+            }
+        }
+    }
+}
+foreach ($node in $allGuardNodes) {
+    if ($node -is [System.Management.Automation.Language.CommandAst]) {
+        if ($node.CommandElements.Count -ge 1 -and $node.CommandElements[0] -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.CommandElements[0].Value -eq 'Deny') {
+            $blockPlaceCount++
+            $lit = $null
+            if ($node.CommandElements.Count -ge 2) { $lit = Get-BlockLiteral $node.CommandElements[1] }
+            if ($null -ne $lit) {
+                $discoveredRules.Add($lit)
+            }
+            elseif ($node.CommandElements.Count -ge 2 -and $node.CommandElements[1] -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                $pendingDenyVars.Add([pscustomobject]@{ Var = $node.CommandElements[1].VariablePath.UserPath; Line = $node.Extent.StartLineNumber })
+            }
+            else {
+                $unresolvedBlockPlaces.Add("Deny at line $($node.Extent.StartLineNumber) has no literal message")
+            }
+            continue
+        }
+    }
+    if ($node -is [System.Management.Automation.Language.ExitStatementAst]) {
+        $exitText = ''
+        if ($null -ne $node.Pipeline -and $node.Pipeline.PipelineElements.Count -ge 1) { $exitText = $node.Pipeline.PipelineElements[0].Extent.Text.Trim() }
+        if ($exitText -eq '2') {
+            $blockPlaceCount++
+            if ((Get-EnclosingFunctionName $node) -ne 'Deny') {
+                $unresolvedBlockPlaces.Add("exit 2 at line $($node.Extent.StartLineNumber) is outside the Deny function and has no literal message")
+            }
+        }
+        continue
+    }
+    if ($node -is [System.Management.Automation.Language.ReturnStatementAst]) {
+        if ($null -eq $node.Pipeline -or $node.Pipeline.PipelineElements.Count -lt 1) { continue }
+        $elem = $node.Pipeline.PipelineElements[0]
+        $lit = Get-FirstExprLiteral $elem
+        if ($null -eq $lit) {
+            $rv = Get-ExprVariableName $elem
+            if ($null -ne $rv -and $varLiteralAssign.ContainsKey($rv)) { $lit = $varLiteralAssign[$rv] }
+        }
+        if ($null -ne $lit) {
+            $blockPlaceCount++
+            $discoveredRules.Add($lit)
+            $ef = Get-EnclosingFunctionName $node
+            if ($null -ne $ef) {
+                if (-not $funcReturnLiterals.ContainsKey($ef)) { $funcReturnLiterals[$ef] = [System.Collections.Generic.List[string]]::new() }
+                $funcReturnLiterals[$ef].Add($lit)
+            }
+        }
+    }
+}
+foreach ($pending in $pendingDenyVars) {
+    $resolved = $false
+    if ($varCallAssign.ContainsKey($pending.Var)) {
+        $fn = $varCallAssign[$pending.Var]
+        if ($funcReturnLiterals.ContainsKey($fn) -and $funcReturnLiterals[$fn].Count -gt 0) { $resolved = $true }
+    }
+    if ($varLiteralAssign.ContainsKey($pending.Var)) {
+        $resolved = $true
+        if (-not $discoveredRules.Contains($varLiteralAssign[$pending.Var])) { $discoveredRules.Add($varLiteralAssign[$pending.Var]) }
+    }
+    if (-not $resolved) {
+        $unresolvedBlockPlaces.Add("Deny at line $($pending.Line) passes variable $($pending.Var) which is not assigned from a function returning literal block messages (or a literal)")
+    }
+}
+$script:checks++
+if ($discoveredRules.Count -lt 12) {
+    Write-CheckFail "drift check found only $($discoveredRules.Count) block rules in guard.ps1 (block places=$blockPlaceCount), expected at least 12"
+}
+else {
+    Write-Host "  ok       drift check found $($discoveredRules.Count) block rules at $blockPlaceCount block places in guard.ps1 (parser)"
+}
+foreach ($unresolvedPlace in $unresolvedBlockPlaces) {
+    $script:checks++
+    Write-CheckFail "block place with no mappable literal message: $unresolvedPlace. Add a literal message, or map it in `$ruleExamples."
+}
+$ruleExamples = [ordered]@{
+    'writing into a build output or dependency directory ($Path). Edit the source instead.' = (Edit '/repo/node_modules/pkg/index.js')
+    'writing inside .git. Use git commands rather than editing repository internals.' = (Edit '/repo/.git/config')
+    'writing outside the session worktree boundary ($Boundary). Edit files inside your working copy.' = (Edit $outside -Cwd $sessionCwd)
+    'force-push has no explicit destination. Name the remote and task ref (for example: origin HEAD:refs/heads/feature/123-fix).' = (Bash 'git push --force-with-lease')
+    'delete of a protected branch. Delete a merged task branch instead, and let the PR flow retire the ref.' = (Bash 'git push origin --delete main')
+    'force-push to a protected branch. Push a task branch and open a PR instead.' = (Bash 'git push --force origin main')
+    'delete destination is still implicit or spans multiple refs. Name one explicit task branch to delete.' = (Bash 'git push origin --delete HEAD')
+    'force-push destination is still implicit or spans multiple refs. Name one explicit task branch destination.' = (Bash 'git push --force origin HEAD')
+    'recursive force-delete of a root, home, or glob target. Delete a specific subpath instead.' = (Bash 'rm -rf /')
+    'recursive delete of node_modules/bin/obj. Use `dotnet clean` or a fresh restore instead.' = (Bash 'rm -rf node_modules')
+    'git reset --hard to a remote ref discards local commits irreversibly. Confirm intent and run it yourself.' = (Bash 'git reset --hard origin/main')
+    'discarding all working-tree changes. Restore specific paths instead.' = (Bash 'git checkout -- .')
+}
+foreach ($rule in $discoveredRules) {
+    $script:checks++
+    if (-not $ruleExamples.Contains($rule)) {
+        Write-CheckFail "unlisted guard.ps1 block rule: '$rule'. Add an example payload to `$ruleExamples in hooks/Test-QuickAllow.ps1, update hooks/quick-allow.sh if needed, and update the pinned SHA-256 hashes."
+        continue
+    }
+    $res = Invoke-QuickAllow -Hook 'guard' -Payload $ruleExamples[$rule] -ProjectDir $installedPosix
+    if ($res.ExitCode -eq 2) {
+        Write-Host "  ok       rule blocked (exit=2): $($rule.Substring(0, [Math]::Min(60, $rule.Length)))"
+    }
+    else {
+        Write-CheckFail "listed rule example was NOT blocked (exit=$($res.ExitCode)): '$rule'"
+    }
+}
+
+$script:checks++
+$staleExamples = @($ruleExamples.Keys | Where-Object { -not $discoveredRules.Contains($_) })
+if ($staleExamples.Count -eq 0) {
+    Write-Host "  ok       no stale rule examples (all $($ruleExamples.Count) listed examples still exist in guard.ps1)"
+}
+else {
+    foreach ($stale in $staleExamples) {
+        Write-CheckFail "stale rule example whose rule no longer exists in guard.ps1: '$stale'. Remove it from `$ruleExamples or restore the rule."
+    }
+}
+$script:checks++
+$restoreRes = Invoke-QuickAllow -Hook 'guard' -Payload (Bash 'git restore .') -ProjectDir $installedPosix
+if ($restoreRes.ExitCode -eq 2) {
+    Write-Host '  ok       discard rule also blocks git restore . (exit=2, guards the restore condition in quick-allow.sh)'
+}
+else {
+    Write-CheckFail "git restore . was NOT blocked (exit=$($restoreRes.ExitCode)); the discard rule example only uses git checkout"
+}
+
+Write-Host ''
+Write-Host 'Verifying in-process guard verdicts (12 blocked examples deny, 3 harmless allow):'
+# Record the first verdict in $script:__qaVerdict before throwing. A plain
+# throw is not enough: Deny-OutsideBoundary wraps its Deny call in try/catch,
+# which swallows the throw and then falls through to Allow (real exit 2 would
+# have ended the process). First recorded verdict wins; a recorded deny that
+# is swallowed still reports deny, and a guard that swallows every throw
+# records allow for blocked examples, which the pre-check below catches.
+$inProcGuardSrc = $guardSource.Replace('exit 0', "if (`$null -eq `$script:__qaVerdict) { `$script:__qaVerdict = '__QA_ALLOW__' }; throw '__QA_ALLOW__'").Replace('exit 2', "`$script:__qaVerdict = '__QA_DENY__'; throw '__QA_DENY__'")
+$inProcGuardSb = $null
+$inProcCreateError = $null
+try { $inProcGuardSb = [scriptblock]::Create($inProcGuardSrc) } catch { $inProcCreateError = "$_" }
+function Invoke-InProcessGuard {
+    param([string]$PayloadIn)
+    $result = $null
+    $origIn2 = [Console]::In
+    $origErr2 = [Console]::Error
+    try {
+        $script:__qaVerdict = $null
+        [Console]::SetIn([System.IO.StringReader]::new($PayloadIn))
+        [Console]::SetError([System.IO.StringWriter]::new())
+        $thrown = $null
+        try {
+            & $inProcGuardSb
+        }
+        catch {
+            $thrown = "$_"
+        }
+        if ($null -ne $script:__qaVerdict) {
+            # The recorded first verdict wins (see the transform above). The
+            # throw that escaped guard.ps1 must still be one of the two
+            # markers; anything else means guard.ps1 exited another way.
+            if ($thrown -eq '__QA_ALLOW__' -or $thrown -eq '__QA_DENY__') { $result = $script:__qaVerdict }
+            else { $result = "<invalid:recorded=$script:__qaVerdict,thrown=$thrown>" }
+        }
+        elseif ($thrown -eq '__QA_ALLOW__' -or $thrown -eq '__QA_DENY__') {
+            $result = $thrown
+        }
+        else {
+            $result = "<invalid:$thrown>"
+        }
+    }
+    finally {
+        [Console]::SetIn($origIn2)
+        [Console]::SetError($origErr2)
+    }
+    return $result
+}
+$script:checks++
+if ($null -ne $inProcCreateError -or $null -eq $inProcGuardSb) {
+    Write-CheckFail "in-process guard could not be built from guard.ps1 text replacement: $inProcCreateError"
+}
+else {
+    $preDeny = 0
+    $preAllow = 0
+    foreach ($examplePayload in $ruleExamples.Values) {
+        $v = Invoke-InProcessGuard ([string]$examplePayload)
+        if ($v -eq '__QA_DENY__') { $preDeny++ }
+        else { Write-CheckFail "in-process guard did not deny a blocked example (verdict='$v'): $($examplePayload.Substring(0, [Math]::Min(100, $examplePayload.Length)))" }
+    }
+    $harmlessPayloads = @((Bash 'dotnet build'), (Edit '/repo/src/Api/Program.cs'), (Bash 'rm src/Temp.cs'))
+    foreach ($harmlessPayload in $harmlessPayloads) {
+        $v = Invoke-InProcessGuard ([string]$harmlessPayload)
+        if ($v -eq '__QA_ALLOW__') { $preAllow++ }
+        else { Write-CheckFail "in-process guard did not allow a harmless example (verdict='$v'): $($harmlessPayload.Substring(0, [Math]::Min(100, $harmlessPayload.Length)))" }
+    }
+    if ($preDeny -eq 12 -and $preAllow -eq 3) {
+        Write-Host "  ok       in-process guard: deny 12/12 blocked examples, allow 3/3 harmless"
+    }
+    else {
+        Write-CheckFail "in-process guard pre-check counts wrong: deny=$preDeny (want 12), allow=$preAllow (want 3)"
+    }
+}
+
+Write-Host ''
+Write-Host 'Verifying seeded random comparison (300 requests, quick path vs real guard.ps1):'
+$rng = [System.Random]::new(20261229)
+$randKeywords = @('dotnet build', 'git', 'push', 'reset', 'checkout', 'restore', 'rm', '-rf', '-f', '--force', '--hard', '--delete', 'origin/main', 'main', 'HEAD', 'node_modules', 'src/bin', 'src/obj', '.git', 'echo ok', 'ls')
+$randSeps = @(' ', '  ', '; ', ' && ', ' || ', ' | ', '\t', '\n', '\r')
+$randQuotes = @('', '"', "'", '\"')
+$randEscapes = @('', '\\', '\u0070', '\u0072', '\u0063', '\b', '\f', '$HOME', '$FOO')
+function ConvertTo-JsonCommandText {
+    param([string]$Cmd, [bool]$RealEscapes)
+    if (-not $RealEscapes) { return $Cmd.Replace('\', '\\').Replace('"', '\"') }
+    $sb2 = [System.Text.StringBuilder]::new()
+    $ci = 0
+    while ($ci -lt $Cmd.Length) {
+        $ch = $Cmd[$ci]
+        if ($ch -eq '\' -and ($ci + 1) -lt $Cmd.Length) {
+            $nx = $Cmd[$ci + 1]
+            if ($nx -in @('t', 'n', 'r', '"', '/')) {
+                [void]$sb2.Append('\'); [void]$sb2.Append($nx); $ci += 2; continue
+            }
+            if ($nx -eq 'u' -and ($ci + 5) -lt $Cmd.Length -and $Cmd.Substring($ci + 2, 4) -match '^[0-9a-fA-F]{4}$') {
+                [void]$sb2.Append($Cmd.Substring($ci, 6)); $ci += 6; continue
+            }
+            if ($nx -eq '\') {
+                [void]$sb2.Append('\\'); $ci += 2; continue
+            }
+            # \b and \f stay double-escaped on purpose: quick-allow.sh rejects
+            # those escapes and falls through, which the plain form also covers.
+            [void]$sb2.Append('\\'); $ci += 1; continue
+        }
+        if ($ch -eq '"') { [void]$sb2.Append('\"'); $ci += 1; continue }
+        [void]$sb2.Append($ch); $ci += 1
+    }
+    return $sb2.ToString()
+}
+$randPayloads = [System.Collections.Generic.List[string]]::new()
+$randRealCount = 0
+for ($i = 0; $i -lt 300; $i++) {
+    $mode = $rng.Next(10)
+    $parts = 1..$rng.Next(2, 5) | ForEach-Object { $randKeywords[$rng.Next($randKeywords.Count)] }
+    $sep = $randSeps[$rng.Next($randSeps.Count)]
+    $q = $randQuotes[$rng.Next($randQuotes.Count)]
+    $esc = $randEscapes[$rng.Next($randEscapes.Count)]
+    $cmd = ($parts -join $sep) + $esc
+    if ($q) { $cmd = "$q$cmd$q" }
+    if ($mode -eq 0) { $cmd = 'dotnet build ' + ('x' * $rng.Next(100, 17000)) }
+    # A third of the requests carry real JSON escapes (\t \n \r \" \uXXXX stay
+    # single-backslash in the JSON text and decode to tab/newline/CR/quote/p
+    # in guard.ps1); the other two thirds use the plain doubled form above.
+    $useRealEscapes = ($i % 3 -eq 0)
+    if ($useRealEscapes) { $randRealCount++ }
+    $safeCmd = ConvertTo-JsonCommandText $cmd $useRealEscapes
+    if ($mode -eq 1) {
+        $randPayloads.Add("{`"tool_input`":{`"command`":`"$safeCmd`"},`"tool_name`":`"Bash`"}")
+    } elseif ($mode -eq 2) {
+        $randPayloads.Add("{`"tool_name`":`"Bash`",`"tool_name`":`"Bash`",`"tool_input`":{`"command`":`"$safeCmd`"}}")
+    } elseif ($mode -eq 3) {
+        $randPayloads.Add("{`"cwd`":`"F:/Dev/demo`",`"tool_name`":`"Bash`",`"tool_input`":{`"command`":`"$safeCmd`"}}")
+    } else {
+        $randPayloads.Add("{`"session_id`":`"s-$i`",`"tool_name`":`"Bash`",`"tool_input`":{`"command`":`"$safeCmd`"}}")
+    }
+}
+$randDriver = Join-Path ([System.IO.Path]::GetTempPath()) ("qa-rand-" + [guid]::NewGuid().ToString('N') + '.sh')
+[System.IO.File]::WriteAllText($randDriver, ($batchDriverText -replace "`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
+$randInput = ($randPayloads -join "`n") + "`n"
+$randResult = Invoke-Process -FileName $bash -Arguments @((ConvertTo-PosixPath $randDriver), (ConvertTo-PosixPath (Join-Path $installedRepo 'scripts/hooks/quick-allow.sh'))) -InputText $randInput -EnvOverrides @{ CLAUDE_PROJECT_DIR = $installedPosix }
+Remove-Item -LiteralPath $randDriver -Force -ErrorAction SilentlyContinue
+$randAllowedIdx = [System.Collections.Generic.List[int]]::new()
+$randCaseCount = 0
+foreach ($line in ($randResult.Stdout -split "`n")) {
+    if ($line -match '^CASE \d+ rc=\d+ ft=\d+$') { $randCaseCount++ }
+    if ($line -match '^CASE (\d+) rc=0 ft=0$') { $randAllowedIdx.Add([int]$Matches[1] - 1) }
+}
+$script:checks++
+if ($randCaseCount -eq 300) {
+    Write-Host "  ok       random driver returned exactly 300 CASE lines"
+}
+else {
+    Write-CheckFail "random driver returned $randCaseCount CASE lines, expected exactly 300 (driver exit=$($randResult.ExitCode), stderr='$($randResult.Stderr.Trim().Substring(0, [Math]::Min(200, $randResult.Stderr.Trim().Length)))')"
+}
+$script:checks++
+if ($randAllowedIdx.Count -ge 80) {
+    Write-Host "  ok       random quick-allowed count $($randAllowedIdx.Count) is at least 80"
+}
+else {
+    Write-CheckFail "only $($randAllowedIdx.Count) of 300 random requests were quick-allowed, expected at least 80; the random comparison is not proving much"
+}
+$randMismatches = 0
+$randInvalidVerdicts = 0
+foreach ($idx in $randAllowedIdx) {
+    $verdict = Invoke-InProcessGuard $randPayloads[$idx]
+    if ($verdict -eq '__QA_DENY__') {
+        $randMismatches++
+        Write-CheckFail "random request #$idx was quick-allowed but BLOCKED by guard.ps1: $($randPayloads[$idx].Substring(0, [Math]::Min(120, $randPayloads[$idx].Length)))"
+    }
+    elseif ($verdict -ne '__QA_ALLOW__') {
+        $randInvalidVerdicts++
+        Write-CheckFail "random request #$idx got invalid in-process guard verdict '$verdict' (expected exactly __QA_ALLOW__ or __QA_DENY__): guard.ps1 may swallow the throw or exit another way"
+    }
+}
+$script:checks++
+if ($randMismatches -eq 0 -and $randInvalidVerdicts -eq 0) {
+    Write-Host "  ok       seeded random comparison: $($randPayloads.Count) requests ($randRealCount with real JSON escapes), $($randAllowedIdx.Count) quick-allowed, 0 blocked by guard.ps1, 0 invalid verdicts"
+}
+
 foreach ($path in $tempReposToClean) {
     Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
 }
