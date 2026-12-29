@@ -7,7 +7,7 @@
 #
 #   pwsh ./packs/dotnet/scripts/Test-AnalyzerBuildReuse.ps1 [-Case <int[]>]
 # -Case runs only the listed cases; each case primes its own cache and the
-# cases 16-21 use their own fixture folder, so a case also passes on its own.
+# cases 16-22 use their own fixture folder, so a case also passes on its own.
 
 [CmdletBinding()]
 param([int[]]$Case = @())
@@ -230,10 +230,10 @@ function Assert-CacheExists {
         "no cache entry at $PathToCheck"
 }
 
-$allCases = @(1..21)
+$allCases = @(1..22)
 $selected = if ($Case.Count -eq 0) { $allCases } else { @($Case) }
 foreach ($caseNumber in $selected) {
-    if ($caseNumber -notin $allCases) { throw "unknown -Case $caseNumber (valid: 1-21)" }
+    if ($caseNumber -notin $allCases) { throw "unknown -Case $caseNumber (valid: 1-22)" }
 }
 
 Write-Host ''
@@ -683,6 +683,126 @@ try {
     Assert-That 'HARNESS_ANALYZER_REUSE=0 stores no entry' `
         (-not (Test-Path -LiteralPath $cachePath21)) `
         'an entry was stored while reuse was disabled'
+    }
+
+    if ($selected -contains 22) {
+    Write-Host 'Case 22: batched git hash-object with many untracked and ignored files'
+    $caseRepo22 = New-Fixture
+    $cachePath22 = Get-CachePath $caseRepo22
+    Add-Content -LiteralPath (Join-Path $caseRepo22 '.gitignore') -Value 'ignored-batch/'
+    $untrackedDir22 = Join-Path $caseRepo22 'untracked-batch'
+    $ignoredDir22 = Join-Path $caseRepo22 'ignored-batch'
+    New-Item -ItemType Directory -Path $untrackedDir22 -Force | Out-Null
+    New-Item -ItemType Directory -Path $ignoredDir22 -Force | Out-Null
+    for ($i = 1; $i -le 25; $i++) {
+        $tag = '{0:D2}' -f $i
+        Set-Content -LiteralPath (Join-Path $untrackedDir22 "u$tag.txt") -Encoding UTF8 -Value "untracked content $tag" -NoNewline
+        Set-Content -LiteralPath (Join-Path $ignoredDir22 "i$tag.cs") -Encoding UTF8 -Value "namespace Ignored; public static class I$tag { public static int V => $i; }`n" -NoNewline
+    }
+
+    $realGit22 = (Get-Command git -CommandType Application | Select-Object -First 1).Source
+    $gitLog22 = Join-Path (New-TempDir -Prefix 'analyzer-reuse-git-log') 'calls.txt'
+    $scriptPath22 = Join-Path $caseRepo22 "scripts/$roslyn"
+    $prevRepo22 = [Environment]::GetEnvironmentVariable('HARNESS_REPO_ROOT')
+    $prevReuse22 = [Environment]::GetEnvironmentVariable('HARNESS_ANALYZER_REUSE')
+    $prevRealGit22 = [Environment]::GetEnvironmentVariable('HARNESS_REUSE_REAL_GIT')
+    $prevGitLog22 = [Environment]::GetEnvironmentVariable('HARNESS_REUSE_GIT_LOG')
+    try {
+        [Environment]::SetEnvironmentVariable('HARNESS_REPO_ROOT', $caseRepo22)
+        [Environment]::SetEnvironmentVariable('HARNESS_ANALYZER_REUSE', '')
+        [Environment]::SetEnvironmentVariable('HARNESS_REUSE_REAL_GIT', $realGit22)
+        [Environment]::SetEnvironmentVariable('HARNESS_REUSE_GIT_LOG', $gitLog22)
+        $cmd22 = @"
+function global:git {
+    if (`$args -contains 'hash-object') {
+        [System.IO.File]::AppendAllText(`$env:HARNESS_REUSE_GIT_LOG, "hash-object``n")
+    }
+    if (`$args -contains '--stdin-paths') {
+        `$input | & `$env:HARNESS_REUSE_REAL_GIT @args
+    }
+    else {
+        & `$env:HARNESS_REUSE_REAL_GIT @args
+    }
+}
+& '$scriptPath22' -Files 'A/Mixed.cs'
+exit `$LASTEXITCODE
+"@
+        $pwshArgs22 = @('-NoProfile')
+        if ($IsWindows) { $pwshArgs22 += @('-WindowStyle', 'Hidden') }
+        $pwshArgs22 += @('-Command', $cmd22)
+        $r22aOut = & pwsh @pwshArgs22 2>&1 | Out-String
+        $r22aExit = $LASTEXITCODE
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable('HARNESS_REPO_ROOT', $prevRepo22)
+        [Environment]::SetEnvironmentVariable('HARNESS_ANALYZER_REUSE', $prevReuse22)
+        [Environment]::SetEnvironmentVariable('HARNESS_REUSE_REAL_GIT', $prevRealGit22)
+        [Environment]::SetEnvironmentVariable('HARNESS_REUSE_GIT_LOG', $prevGitLog22)
+    }
+    Assert-That 'many untracked/ignored files - priming run built' `
+        ((Get-BuildCount $r22aOut) -eq 1) `
+        "exit $r22aExit; builds=$(Get-BuildCount $r22aOut); output: $($r22aOut.Trim())"
+    Assert-CacheExists 'many untracked/ignored files' $cachePath22
+    $hashCalls22 = if (Test-Path -LiteralPath $gitLog22) {
+        @(Get-Content -LiteralPath $gitLog22 | Where-Object { $_ -eq 'hash-object' }).Count
+    } else { 0 }
+    Assert-That 'git hash-object process count does not grow with file count (50 files, <= 4 calls)' `
+        ($hashCalls22 -gt 0 -and $hashCalls22 -le 4) `
+        "observed $hashCalls22 hash-object calls"
+
+    $r22b = Invoke-Gate -Repo $caseRepo22 -Script $roslyn -GateArgs $mixedArgs
+    Assert-That 'many untracked and ignored files reuse on the second run' `
+        ((Test-ReuseLine $r22b.Output) -and (Get-BuildCount $r22b.Output) -eq 0) `
+        "exit $($r22b.Exit); builds=$(Get-BuildCount $r22b.Output); reuse=$(Test-ReuseLine $r22b.Output)"
+
+    # Changing first, middle, and last untracked files forces a rebuild.
+    foreach ($entry in @(
+        @{ Label = 'first untracked'; Path = (Join-Path $untrackedDir22 'u01.txt') }
+        @{ Label = 'middle untracked'; Path = (Join-Path $untrackedDir22 'u13.txt') }
+        @{ Label = 'last untracked'; Path = (Join-Path $untrackedDir22 'u25.txt') }
+        @{ Label = 'first ignored'; Path = (Join-Path $ignoredDir22 'i01.cs') }
+    )) {
+        Add-Content -LiteralPath $entry.Path -Value ' // edited'
+        $rEdit22 = Invoke-Gate -Repo $caseRepo22 -Script $roslyn -GateArgs $mixedArgs
+        Assert-Built "editing $($entry.Label) file" $rEdit22
+    }
+
+    # Exchanging the content of two untracked files forces a rebuild.
+    $swapA22 = Join-Path $untrackedDir22 'u02.txt'
+    $swapB22 = Join-Path $untrackedDir22 'u03.txt'
+    $contentA22 = [System.IO.File]::ReadAllText($swapA22)
+    $contentB22 = [System.IO.File]::ReadAllText($swapB22)
+    [System.IO.File]::WriteAllText($swapA22, $contentB22)
+    [System.IO.File]::WriteAllText($swapB22, $contentA22)
+    $rSwap22 = Invoke-Gate -Repo $caseRepo22 -Script $roslyn -GateArgs $mixedArgs
+    Assert-Built 'exchanging content of two untracked files' $rSwap22
+
+    # A file that cannot be read gives no reuse.
+    $lockedFile22 = Join-Path $untrackedDir22 'u04.txt'
+    $lockStream22 = $null
+    try {
+        if ($IsWindows) {
+            $lockStream22 = [System.IO.File]::Open($lockedFile22, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        }
+        else {
+            & chmod 000 $lockedFile22
+        }
+        $probeOut22 = & git hash-object $lockedFile22 2>&1 | Out-String
+        $probeExit22 = $LASTEXITCODE
+        Assert-That 'unreadable file really cannot be read by git hash-object' `
+            ($probeExit22 -ne 0) `
+            "expected git hash-object to fail, got exit $probeExit22; output: $($probeOut22.Trim())"
+        $rLocked22 = Invoke-Gate -Repo $caseRepo22 -Script $roslyn -GateArgs $mixedArgs
+        Assert-Built 'unreadable file gives no reuse' $rLocked22
+    }
+    finally {
+        if ($null -ne $lockStream22) {
+            $lockStream22.Dispose()
+        }
+        elseif (-not $IsWindows) {
+            & chmod 644 $lockedFile22
+        }
+    }
     }
 }
 finally {

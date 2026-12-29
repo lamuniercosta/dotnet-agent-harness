@@ -694,39 +694,63 @@ function Invoke-AnalyzerBuild {
                 return (-not ($info.Attributes -band [System.IO.FileAttributes]::ReparsePoint))
             }
 
+            $hashObjectBatch = {
+                param([string[]]$Paths)
+                if ($null -eq $Paths -or $Paths.Count -eq 0) { return @() }
+                foreach ($norm in $Paths) {
+                    if ($norm.Contains("`n") -or $norm.Contains("`r") -or $norm.StartsWith('"')) { return $null }
+                    if (-not (& $testNotReparse $norm)) { return $null }
+                }
+                $previousOutputEncoding = $OutputEncoding
+                try {
+                    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+                    $hashOut = @($Paths | & git -C $repoFull hash-object --stdin-paths 2>$null)
+                    $hashExit = $LASTEXITCODE
+                }
+                finally {
+                    $OutputEncoding = $previousOutputEncoding
+                }
+                if ($hashExit -ne 0 -or $hashOut.Count -ne $Paths.Count) { return $null }
+                $lines = [System.Collections.Generic.List[string]]::new($Paths.Count)
+                for ($i = 0; $i -lt $Paths.Count; $i++) {
+                    $value = if ($null -eq $hashOut[$i]) { '' } else { $hashOut[$i].ToString().Trim() }
+                    if ([string]::IsNullOrWhiteSpace($value)) { return $null }
+                    if ($value -notmatch '^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$') { return $null }
+                    $lines.Add("$($Paths[$i])`t$value")
+                }
+                return $lines.ToArray()
+            }
+
             $untrackedRaw = & git -C $repoFull ls-files --others --exclude-standard -z 2>$null
             if ($LASTEXITCODE -ne 0) { return $null }
-            $untracked = @(& $splitZ $untrackedRaw | Sort-Object)
+            $untrackedPaths = @(& $splitZ $untrackedRaw | Sort-Object | ForEach-Object { $_.Replace('\', '/') })
             $untrackedLines = @()
-            foreach ($rel in $untracked) {
-                $norm = $rel.Replace('\', '/')
-                if (-not (& $testNotReparse $norm)) { return $null }
-                $hashOut = @(& git -C $repoFull hash-object -- $norm 2>$null)
-                if ($LASTEXITCODE -ne 0 -or -not $hashOut) { return $null }
-                $value = ($hashOut | Select-Object -First 1).ToString().Trim()
-                if ([string]::IsNullOrWhiteSpace($value)) { return $null }
-                $untrackedLines += "$norm`t$value"
+            if ($untrackedPaths.Count -gt 0) {
+                $untrackedLines = & $hashObjectBatch $untrackedPaths
+                if ($null -eq $untrackedLines) { return $null }
+                $untrackedLines = @($untrackedLines)
             }
 
             $ignoredRaw = & git -C $repoFull ls-files --others --ignored --exclude-standard -z 2>$null
             if ($LASTEXITCODE -ne 0) { return $null }
-            $ignored = @(& $splitZ $ignoredRaw | Sort-Object)
+            $ignoredPaths = @(
+                & $splitZ $ignoredRaw | Sort-Object | ForEach-Object {
+                    $norm = $_.Replace('\', '/')
+                    if ($norm -match '(^|/)(bin|obj|node_modules)(/|$)') { return }
+                    $leaf = [System.IO.Path]::GetFileName($norm)
+                    $isHashedName = $leaf -ieq '.editorconfig' -or $leaf -ieq 'NuGet.config' -or
+                        $leaf -ieq 'global.json' -or $leaf -ieq 'packages.lock.json' -or
+                        $leaf -ieq 'stylecop.json' -or $leaf -ieq 'CodeMetricsConfig.txt' -or
+                        $leaf -imatch '^BannedSymbols.*\.txt$'
+                    if (-not ($isHashedName -or $leaf -imatch '\.(props|targets|user|globalconfig|rsp|cs|razor|cshtml|resx|csproj|sln|slnx|ruleset)$')) { return }
+                    $norm
+                }
+            )
             $ignoredLines = @()
-            foreach ($rel in $ignored) {
-                $norm = $rel.Replace('\', '/')
-                if ($norm -match '(^|/)(bin|obj|node_modules)(/|$)') { continue }
-                $leaf = [System.IO.Path]::GetFileName($norm)
-                $isHashedName = $leaf -ieq '.editorconfig' -or $leaf -ieq 'NuGet.config' -or
-                    $leaf -ieq 'global.json' -or $leaf -ieq 'packages.lock.json' -or
-                    $leaf -ieq 'stylecop.json' -or $leaf -ieq 'CodeMetricsConfig.txt' -or
-                    $leaf -imatch '^BannedSymbols.*\.txt$'
-                if (-not ($isHashedName -or $leaf -imatch '\.(props|targets|user|globalconfig|rsp|cs|razor|cshtml|resx|csproj|sln|slnx|ruleset)$')) { continue }
-                if (-not (& $testNotReparse $norm)) { return $null }
-                $hashOut = @(& git -C $repoFull hash-object -- $norm 2>$null)
-                if ($LASTEXITCODE -ne 0 -or -not $hashOut) { return $null }
-                $value = ($hashOut | Select-Object -First 1).ToString().Trim()
-                if ([string]::IsNullOrWhiteSpace($value)) { return $null }
-                $ignoredLines += "$norm`t$value"
+            if ($ignoredPaths.Count -gt 0) {
+                $ignoredLines = & $hashObjectBatch $ignoredPaths
+                if ($null -eq $ignoredLines) { return $null }
+                $ignoredLines = @($ignoredLines)
             }
 
             $parentLines = @()
