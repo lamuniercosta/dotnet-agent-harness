@@ -241,7 +241,20 @@ function Test-TrxBaselinePassed {
 
 function Test-TrxKilled {
     <# Killed in the batch only with proof: a Failed result for this scenario
-       whose message or output contains this scenario's sentinel step text. #>
+       where BOTH evidence lines agree the sentinel step itself was undefined:
+       the line holding this scenario's sentinel step text is directly followed
+       by Reqnroll's undefined trace line for that step ('-> No matching step
+       definition found'), AND the failure message (ErrorInfo/Message, not the
+       output) contains 'No matching step definition found'. Either line alone
+       is not proof: a binding that accepts any text can throw ('-> error:')
+       only because another scenario in the same batch failed earlier, and an
+       ignored undefined step can leave the undefined trace in the output while
+       the failure message is a hook that threw because an earlier scenario
+       ran. That a step is undefined does not depend on other scenarios, so
+       only the undefined marker step proves the kill; a sentinel line followed
+       by '-> skipped ...', '-> done: ...', '-> error:', anything else, or no
+       trace line at all goes to the one-by-one path. Ordinal compare;
+       CRLF and LF handled by splitting on either. #>
     param(
         $Results,
         [string]$Name,
@@ -250,8 +263,17 @@ function Test-TrxKilled {
 
     foreach ($result in @(Get-TrxResultsForScenario -Results $Results -Name $Name)) {
         if ($result.Outcome -ne 'Failed') { continue }
+        if ($result.Message.IndexOf('No matching step definition found', [StringComparison]::Ordinal) -lt 0) { continue }
         $text = "$($result.Message)`n$($result.Output)"
-        if ($text.IndexOf($SentinelText, [StringComparison]::Ordinal) -ge 0) { return $true }
+        $lines = @($text -split "`r`n|`n|`r")
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i].IndexOf($SentinelText, [StringComparison]::Ordinal) -lt 0) { continue }
+            if ($i + 1 -ge $lines.Count) { continue }
+            $trace = $lines[$i + 1]
+            if ($trace.StartsWith('-> No matching step definition found', [StringComparison]::Ordinal)) {
+                return $true
+            }
+        }
     }
 
     return $false

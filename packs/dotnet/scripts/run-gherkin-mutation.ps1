@@ -12,7 +12,9 @@
 # Scenarios are batched: one baseline run and one mutated run for all of them
 # (filters joined by '|', chunked; TRX results matched back per scenario).
 # A batch result can only ever say "killed", and only with proof - a Failed
-# result whose message/output contains that scenario's own sentinel step text.
+# result where that scenario's own sentinel step line is directly followed by
+# Reqnroll's undefined trace line for that step AND the failure message says
+# 'No matching step definition found' (see Test-TrxKilled).
 # Every other verdict comes from the original one-by-one path below, unchanged:
 # unclear baselines, and anything the batch could not prove killed.
 
