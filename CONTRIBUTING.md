@@ -13,7 +13,7 @@ skills/               25 SKILL.md — canonical source for host discovery copies
 .claude/agents/       7 canonical agents — rendered for all three hosts
 rules/pipeline/       11 authored rules (3 always-on, 5 glob-scoped, 3 skill-load)
 rules/vendor/         8 third-party .NET rules, glob-scoped (see NOTICE)
-hooks/                4 hook scripts + self-tests
+hooks/                4 hook scripts + quick-allow.sh (Claude fast path) + self-tests
 adapters/             the only per-platform files
 packs/dotnet/         gate scripts + the templates they install
 speckit/              extensions.yml — the entire coupling to Spec Kit
