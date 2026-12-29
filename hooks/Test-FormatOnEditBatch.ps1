@@ -56,7 +56,7 @@ function Read-DotnetSpyLog {
     param([Parameter(Mandatory = $true)] [string] $LogFile)
 
     if (-not (Test-Path -LiteralPath $LogFile)) { return @() }
-    $lines = Get-Content -LiteralPath $LogFile -ErrorAction SilentlyContinue
+    $lines = Get-Content -LiteralPath $LogFile -Encoding UTF8 -ErrorAction SilentlyContinue
     if (-not $lines) { return @() }
 
     $entries = @()
@@ -86,7 +86,8 @@ function Extract-DotnetFormatProject {
         [Parameter(Mandatory = $true)] [object] $Call
     )
     $args = $Call.argv
-    if ($args.Count -lt 2) { return $null }
+    if ($args.Count -lt 3) { return $null }
+    if ($args[1] -eq 'whitespace') { return $args[2] }
     return $args[1]
 }
 
@@ -121,8 +122,7 @@ param([Parameter(ValueFromRemainingArguments=$true)] [string[]] $Args)
 
 $argvOut = @($Args)
 try {
-    $projPath = $Args[1]
-    $projDir = Split-Path -Parent $projPath
+    $projDir = if ($Args.Count -gt 2 -and $Args[1] -eq 'whitespace') { $Args[2] } else { Split-Path -Parent $Args[1] }
     $incIdx = -1
     for ($k = 0; $k -lt $Args.Count; $k++) {
         if ($Args[$k] -eq '--include') { $incIdx = $k; break }
@@ -159,8 +159,7 @@ param([Parameter(ValueFromRemainingArguments=$true)] [string[]] $Args)
 
 $argvOut = @($Args)
 try {
-    $projPath = $Args[1]
-    $projDir = Split-Path -Parent $projPath
+    $projDir = if ($Args.Count -gt 2 -and $Args[1] -eq 'whitespace') { $Args[2] } else { Split-Path -Parent $Args[1] }
     $incIdx = -1
     for ($k = 0; $k -lt $Args.Count; $k++) {
         if ($Args[$k] -eq '--include') { $incIdx = $k; break }
@@ -369,8 +368,8 @@ namespace Orphan;public class Orphan{public int X{get;set;}}
     if ($uniqueProjects.Count -ne 2) { throw "Expected 2 projects formatted in batch payload" }
 
     # --- A4: assert batch --include values per project ---------------------
-    $projACsproj = Join-Path (Join-Path $batchRoot 'ProjectA') 'ProjectA.csproj'
-    $projBCsproj = Join-Path (Join-Path $batchRoot 'ProjectB') 'ProjectB.csproj'
+    $projACsproj = Join-Path $batchRoot 'ProjectA'
+    $projBCsproj = Join-Path $batchRoot 'ProjectB'
 
     foreach ($call in $batchFormatCalls) {
         $proj = Extract-DotnetFormatProject -Call $call
@@ -543,6 +542,418 @@ namespace Orphan;public class Orphan{public int X{get;set;}}
     if ($mixedRes.StdOut -ne '') { throw "hook wrote stdout during mixed payload" }
     $mixedCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
     if ($mixedCalls.Count -ne 0) { throw "Expected 0 dotnet format calls for non-.cs/nonexistent payload" }
+
+    # --- extra cases: .editorconfig whitespace, unused private method, unicode, syntax error ---
+    $extraProj = Join-Path $tempRoot 'ExtraProj'
+    $null = New-Item -ItemType Directory -Force -Path $extraProj
+    Set-Content -LiteralPath (Join-Path $extraProj 'ExtraProj.csproj') -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+"@ -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $extraProj '.editorconfig') -Value @"
+root = true
+
+[*.cs]
+indent_style = space
+indent_size = 2
+dotnet_diagnostic.IDE0051.severity = warning
+"@ -Encoding UTF8
+    $wsFile = Join-Path $extraProj 'Whitespace.cs'
+    $unusedFile = Join-Path $extraProj 'Unused.cs'
+    $accentFile = Join-Path $extraProj ('Caf' + [char]0x00E9 + ' File.cs')
+    $syntaxFile = Join-Path $extraProj 'SyntaxErr.cs'
+
+    Set-Content -LiteralPath $wsFile -Value "namespace ExtraProj;`npublic class Whitespace`n{`n    public int X { get; set; }`n}`n" -Encoding UTF8
+    Set-Content -LiteralPath $unusedFile -Value "namespace ExtraProj;`npublic class Unused`n{`n  private void NeverCalled() { }`n}`n" -Encoding UTF8
+    Set-Content -LiteralPath $accentFile -Value "namespace ExtraProj;public class Cafe{public int X{get;set;}=1;}" -Encoding UTF8
+    Set-Content -LiteralPath $syntaxFile -Value "namespace ExtraProj; public class Broken { public void M( {" -Encoding UTF8
+
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $twoCmd = @(
+        ('*** Update File: ' + $wsFile),
+        ('*** Update File: ' + $unusedFile)
+    ) -join "`n"
+    $twoRes = Invoke-FormatOnEditHook -Cwd $extraProj -CommandText $twoCmd -StderrPath (Join-Path $tempRoot 'stderr-two.txt')
+    if ($twoRes.ExitCode -ne 0) { throw "extra: hook exit code $($twoRes.ExitCode) on two-file payload" }
+    $twoCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($twoCalls.Count -ne 1) { throw "extra: expected 1 call for two files in one project, got $($twoCalls.Count)" }
+    $wsContent = Get-Content -LiteralPath $wsFile -Raw
+    if ($wsContent -notmatch '(?m)^  public int X') { throw "extra: .editorconfig indent_size=2 not applied: $wsContent" }
+    $unusedContent = Get-Content -LiteralPath $unusedFile -Raw
+    if ($unusedContent -notmatch 'NeverCalled') { throw "extra: unused private method was deleted" }
+    Write-Host "EXTRA: .editorconfig whitespace + unused private method + two-file single call verified"
+
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $accentRes = Invoke-FormatOnEditHook -Cwd $extraProj -CommandText ('*** Update File: ' + $accentFile) -StderrPath (Join-Path $tempRoot 'stderr-accent.txt')
+    if ($accentRes.ExitCode -ne 0) { throw "extra: hook exit code $($accentRes.ExitCode) on accent file" }
+    $accentCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($accentCalls.Count -ne 1) { throw "extra: expected 1 call for accent file, got $($accentCalls.Count)" }
+    $accentInc = @(Extract-IncludesAfterIncludeFlag -Argv $accentCalls[0].argv)
+    if ($accentInc.Count -ne 1 -or $accentInc[0] -ne $accentFile) { throw "extra: accent file include mismatch: $($accentInc -join ',')" }
+    $accentContent = Get-Content -LiteralPath $accentFile -Raw
+    if ($accentContent -notmatch '\{ get; set; \} = 1;') { throw "extra: accent file content was not formatted: $accentContent" }
+    Write-Host "EXTRA: space + accented file name verified"
+
+    $syntaxRes = Invoke-FormatOnEditHook -Cwd $extraProj -CommandText ('*** Update File: ' + $syntaxFile) -StderrPath (Join-Path $tempRoot 'stderr-syntax.txt')
+    if ($syntaxRes.ExitCode -ne 0) { throw "extra: hook exit code $($syntaxRes.ExitCode) on syntax error file" }
+    $syntaxContent = Get-Content -LiteralPath $syntaxFile -Raw
+    if ($syntaxContent -notmatch 'Broken' -or $syntaxContent -notmatch 'M\(') { throw "extra: syntax error file lost original words: $syntaxContent" }
+    Write-Host "EXTRA: syntax error file exited 0"
+
+    # --- style problem: hook must NOT fix it, full verify must still report it ---
+    $styleProj = Join-Path $tempRoot 'StyleProj'
+    $null = New-Item -ItemType Directory -Force -Path $styleProj
+    $styleCsproj = Join-Path $styleProj 'StyleProj.csproj'
+    Set-Content -LiteralPath $styleCsproj -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+"@ -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $styleProj '.editorconfig') -Value @"
+root = true
+
+[*.cs]
+indent_style = space
+indent_size = 2
+dotnet_diagnostic.IDE0005.severity = warning
+"@ -Encoding UTF8
+    $styleFile = Join-Path $styleProj 'Style.cs'
+    Set-Content -LiteralPath $styleFile -Value "using System;`n`nnamespace StyleProj;`npublic class Style`n{`n  public int X { get; set; }`n}`n" -Encoding UTF8
+    $styleRes = Invoke-FormatOnEditHook -Cwd $styleProj -CommandText ('*** Update File: ' + $styleFile) -StderrPath (Join-Path $tempRoot 'stderr-style.txt')
+    if ($styleRes.ExitCode -ne 0) { throw "style: hook exit code $($styleRes.ExitCode) on style file" }
+    $styleContent = Get-Content -LiteralPath $styleFile -Raw
+    if ($styleContent -notmatch 'using System;') { throw "style: hook fixed the unused using (whitespace-only hook must not): $styleContent" }
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = $oldPath
+        $verifyOut = @(& dotnet format $styleCsproj --verify-no-changes 2>&1)
+        $verifyExit = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    if ($verifyExit -eq 0) { throw "style: dotnet format --verify-no-changes did not report the planted unused using (exit 0, still present): $($styleContent)" }
+    Write-Host "EXTRA: planted style problem not fixed by hook, reported by --verify-no-changes (exit $verifyExit)"
+
+    # --- fallback cases: #if DEBUG, parent .globalconfig, mixed batch ---
+    $extraCsproj = Join-Path $extraProj 'ExtraProj.csproj'
+    $ifDebugFile = Join-Path $extraProj 'IfDebug.cs'
+    $plainFile = Join-Path $extraProj 'Plain.cs'
+    Set-Content -LiteralPath $ifDebugFile -Value "namespace ExtraProj;`npublic class IfDebug`n{`n#if DEBUG`n    public int D{get;set;}=1;`n#endif`n}`n" -Encoding UTF8
+    Set-Content -LiteralPath $plainFile -Value "namespace ExtraProj;public class Plain{public int P{get;set;}=1;}" -Encoding UTF8
+
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $ifRes = Invoke-FormatOnEditHook -Cwd $extraProj -CommandText ('*** Update File: ' + $ifDebugFile) -StderrPath (Join-Path $tempRoot 'stderr-ifdebug.txt')
+    if ($ifRes.ExitCode -ne 0) { throw "fallback: hook exit code $($ifRes.ExitCode) on #if DEBUG file" }
+    $ifCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($ifCalls.Count -ne 1 -or ($ifCalls[0].argv -contains '--folder')) { throw "fallback: expected 1 project call (no --folder) for #if DEBUG file, got $($ifCalls.Count)" }
+    $ifContent = Get-Content -LiteralPath $ifDebugFile -Raw
+    if ($ifContent -notmatch '(?m)^  public int D \{ get; set; \} = 1;') { throw "fallback: #if DEBUG body was not formatted: $ifContent" }
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = $oldPath
+        $null = @(& dotnet format whitespace $extraCsproj --include 'IfDebug.cs' --verify-no-changes 2>&1)
+        $ifVerifyExit = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    if ($ifVerifyExit -ne 0) { throw "fallback: dotnet format whitespace --verify-no-changes failed for #if DEBUG (exit $ifVerifyExit)" }
+    Write-Host "FALLBACK: #if DEBUG formatted via project and passed --verify-no-changes"
+
+    # Mixed batch: plain file + #if file in the same project -> both --folder and project calls.
+    Set-Content -LiteralPath $ifDebugFile -Value "namespace ExtraProj;`npublic class IfDebug`n{`n#if DEBUG`n    public int D{get;set;}=2;`n#endif`n}`n" -Encoding UTF8
+    Set-Content -LiteralPath $plainFile -Value "namespace ExtraProj;public class Plain{public int P{get;set;}=2;}" -Encoding UTF8
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $mixedBatchCmd = @(
+        ('*** Update File: ' + $plainFile),
+        ('*** Update File: ' + $ifDebugFile)
+    ) -join "`n"
+    $mbRes = Invoke-FormatOnEditHook -Cwd $extraProj -CommandText $mixedBatchCmd -StderrPath (Join-Path $tempRoot 'stderr-mixed-batch.txt')
+    if ($mbRes.ExitCode -ne 0) { throw "fallback: hook exit code $($mbRes.ExitCode) on mixed batch" }
+    $mbCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($mbCalls.Count -ne 2) { throw "fallback: expected 2 calls (folder + project) for mixed batch, got $($mbCalls.Count)" }
+    $folderCall = @($mbCalls | Where-Object { $_.argv -contains '--folder' })
+    $projectCall = @($mbCalls | Where-Object { -not ($_.argv -contains '--folder') })
+    if ($folderCall.Count -ne 1 -or $projectCall.Count -ne 1) { throw "fallback: mixed batch did not split into 1 folder call and 1 project call" }
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = $oldPath
+        $null = @(& dotnet format whitespace $extraCsproj --include 'Plain.cs' 'IfDebug.cs' --verify-no-changes 2>&1)
+        $mbVerifyExit = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    if ($mbVerifyExit -ne 0) { throw "fallback: dotnet format whitespace --verify-no-changes failed for mixed batch (exit $mbVerifyExit)" }
+    Write-Host "FALLBACK: mixed batch (plain + #if) split into folder + project calls and passed --verify-no-changes"
+
+    # Parent .globalconfig with indent_size = 2 -> project call and passes --verify-no-changes.
+    $globalCfgRoot = Join-Path $tempRoot 'GlobalCfgRoot'
+    $globalCfgProj = Join-Path $globalCfgRoot 'GlobalCfgProj'
+    $null = New-Item -ItemType Directory -Force -Path $globalCfgProj
+    Set-Content -LiteralPath (Join-Path $globalCfgRoot '.globalconfig') -Value @"
+is_global = true
+indent_style = space
+indent_size = 2
+"@ -Encoding UTF8
+    $globalCfgCsproj = Join-Path $globalCfgProj 'GlobalCfgProj.csproj'
+    Set-Content -LiteralPath $globalCfgCsproj -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+"@ -Encoding UTF8
+    $globalCfgFile = Join-Path $globalCfgProj 'GlobalCfg.cs'
+    Set-Content -LiteralPath $globalCfgFile -Value "namespace GlobalCfgProj;`npublic class GlobalCfg`n{`n    public int G { get; set; }`n}`n" -Encoding UTF8
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $gcRes = Invoke-FormatOnEditHook -Cwd $globalCfgProj -CommandText ('*** Update File: ' + $globalCfgFile) -StderrPath (Join-Path $tempRoot 'stderr-globalcfg.txt')
+    if ($gcRes.ExitCode -ne 0) { throw "fallback: hook exit code $($gcRes.ExitCode) on .globalconfig file" }
+    $gcCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($gcCalls.Count -ne 1 -or ($gcCalls[0].argv -contains '--folder')) { throw "fallback: expected 1 project call (no --folder) for .globalconfig file, got $($gcCalls.Count)" }
+    $gcContent = Get-Content -LiteralPath $globalCfgFile -Raw
+    if ($gcContent -notmatch '(?m)^  public int G \{ get; set; \}') { throw "fallback: parent .globalconfig indent_size=2 not applied: $gcContent" }
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = $oldPath
+        $null = @(& dotnet format whitespace $globalCfgCsproj --verify-no-changes 2>&1)
+        $gcVerifyExit = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    if ($gcVerifyExit -ne 0) { throw "fallback: dotnet format whitespace --verify-no-changes failed for .globalconfig (exit $gcVerifyExit)" }
+    Write-Host "FALLBACK: parent .globalconfig formatted via project and passed --verify-no-changes"
+
+    # Gap 1: <Compile Remove="Excluded.cs" /> -> project call, excluded file left alone.
+    $exclProj = Join-Path $tempRoot 'ExclProj'
+    $null = New-Item -ItemType Directory -Force -Path $exclProj
+    $exclCsproj = Join-Path $exclProj 'ExclProj.csproj'
+    Set-Content -LiteralPath $exclCsproj -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Excluded.cs" />
+  </ItemGroup>
+</Project>
+"@ -Encoding UTF8
+    $exclFile = Join-Path $exclProj 'Excluded.cs'
+    $exclRaw = "namespace ExclProj;public class Excluded{public int X{get;set;}=1;}`n"
+    Set-Content -LiteralPath $exclFile -Value $exclRaw -Encoding UTF8 -NoNewline
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $exRes = Invoke-FormatOnEditHook -Cwd $exclProj -CommandText ('*** Update File: ' + $exclFile) -StderrPath (Join-Path $tempRoot 'stderr-excl.txt')
+    if ($exRes.ExitCode -ne 0) { throw "fallback: hook exit code $($exRes.ExitCode) on Compile Remove file" }
+    $exCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($exCalls.Count -ne 1 -or ($exCalls[0].argv -contains '--folder')) { throw "fallback: expected 1 project call (no --folder) for Compile Remove, got $($exCalls.Count)" }
+    $exAfter = Get-Content -LiteralPath $exclFile -Raw
+    if ($exAfter -ne $exclRaw) { throw "fallback: Compile Remove file was modified: $exAfter" }
+    Write-Host "FALLBACK: Compile Remove used project mode and left excluded file alone"
+
+    # Gap 2: <Import Project="extra.props" /> (not GetPathOfFileAbove) -> project call.
+    $impProj = Join-Path $tempRoot 'ImpProj'
+    $null = New-Item -ItemType Directory -Force -Path $impProj
+    $impProps = Join-Path $impProj 'extra.props'
+    Set-Content -LiteralPath $impProps -Value @"
+<Project>
+  <ItemGroup>
+    <GlobalAnalyzerConfigFiles Include="custom.globalconfig" />
+  </ItemGroup>
+</Project>
+"@ -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $impProj 'custom.globalconfig') -Value @"
+is_global = true
+indent_style = space
+indent_size = 2
+"@ -Encoding UTF8
+    $impCsproj = Join-Path $impProj 'ImpProj.csproj'
+    Set-Content -LiteralPath $impCsproj -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="extra.props" />
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+"@ -Encoding UTF8
+    $impFile = Join-Path $impProj 'Imp.cs'
+    Set-Content -LiteralPath $impFile -Value "namespace ImpProj;`npublic class Imp`n{`n    public int I { get; set; }`n}`n" -Encoding UTF8
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $impRes = Invoke-FormatOnEditHook -Cwd $impProj -CommandText ('*** Update File: ' + $impFile) -StderrPath (Join-Path $tempRoot 'stderr-imp.txt')
+    if ($impRes.ExitCode -ne 0) { throw "fallback: hook exit code $($impRes.ExitCode) on imported props file" }
+    $impCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($impCalls.Count -ne 1 -or ($impCalls[0].argv -contains '--folder')) { throw "fallback: expected 1 project call (no --folder) for imported props, got $($impCalls.Count)" }
+    $impAfter = Get-Content -LiteralPath $impFile -Raw
+    if ($impAfter -notmatch '(?m)^  public int I \{ get; set; \}') { throw "fallback: imported props globalconfig indent_size=2 not applied: $impAfter" }
+    Write-Host "FALLBACK: non-GetPathOfFileAbove Import used project mode and applied imported globalconfig"
+
+    # Risk 2a: <Compile Condition="'$(A)' > '1'" Remove="Excluded.cs" /> -> project call, excluded file left alone.
+    $exclGtProj = Join-Path $tempRoot 'ExclGtProj'
+    $null = New-Item -ItemType Directory -Force -Path $exclGtProj
+    $exclGtCsproj = Join-Path $exclGtProj 'ExclGtProj.csproj'
+    Set-Content -LiteralPath $exclGtCsproj -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <A>2</A>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Condition="'`$(A)' > '1'" Remove="Excluded.cs" />
+  </ItemGroup>
+</Project>
+"@ -Encoding UTF8
+    $exclGtFile = Join-Path $exclGtProj 'Excluded.cs'
+    $exclGtRaw = "namespace ExclGtProj;public class Excluded{public int X{get;set;}=1;}`n"
+    Set-Content -LiteralPath $exclGtFile -Value $exclGtRaw -Encoding UTF8 -NoNewline
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $exGtRes = Invoke-FormatOnEditHook -Cwd $exclGtProj -CommandText ('*** Update File: ' + $exclGtFile) -StderrPath (Join-Path $tempRoot 'stderr-excl-gt.txt')
+    if ($exGtRes.ExitCode -ne 0) { throw "fallback: hook exit code $($exGtRes.ExitCode) on Compile Remove with '>' in Condition" }
+    $exGtCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($exGtCalls.Count -ne 1 -or ($exGtCalls[0].argv -contains '--folder')) { throw "fallback: expected 1 project call (no --folder) for Compile Remove with '>' in Condition, got $($exGtCalls.Count)" }
+    $exGtAfter = Get-Content -LiteralPath $exclGtFile -Raw
+    if ($exGtAfter -ne $exclGtRaw) { throw "fallback: Compile Remove with '>' in Condition modified excluded file: $exGtAfter" }
+    Write-Host "FALLBACK: Compile Remove with '>' in Condition used project mode and left excluded file alone"
+
+    # Risk 2b: <Import Condition="'$(A)' > '1'" Project="extra.props" /> -> project call.
+    $impGtProj = Join-Path $tempRoot 'ImpGtProj'
+    $null = New-Item -ItemType Directory -Force -Path $impGtProj
+    $impGtProps = Join-Path $impGtProj 'extra.props'
+    Set-Content -LiteralPath $impGtProps -Value @"
+<Project>
+  <ItemGroup>
+    <GlobalAnalyzerConfigFiles Include="custom.globalconfig" />
+  </ItemGroup>
+</Project>
+"@ -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $impGtProj 'custom.globalconfig') -Value @"
+is_global = true
+indent_style = space
+indent_size = 2
+"@ -Encoding UTF8
+    $impGtCsproj = Join-Path $impGtProj 'ImpGtProj.csproj'
+    Set-Content -LiteralPath $impGtCsproj -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <A>2</A>
+  </PropertyGroup>
+  <Import Condition="'`$(A)' > '1'" Project="extra.props" />
+</Project>
+"@ -Encoding UTF8
+    $impGtFile = Join-Path $impGtProj 'Imp.cs'
+    Set-Content -LiteralPath $impGtFile -Value "namespace ImpGtProj;`npublic class Imp`n{`n    public int I { get; set; }`n}`n" -Encoding UTF8
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $impGtRes = Invoke-FormatOnEditHook -Cwd $impGtProj -CommandText ('*** Update File: ' + $impGtFile) -StderrPath (Join-Path $tempRoot 'stderr-imp-gt.txt')
+    if ($impGtRes.ExitCode -ne 0) { throw "fallback: hook exit code $($impGtRes.ExitCode) on Import with '>' in Condition" }
+    $impGtCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($impGtCalls.Count -ne 1 -or ($impGtCalls[0].argv -contains '--folder')) { throw "fallback: expected 1 project call (no --folder) for Import with '>' in Condition, got $($impGtCalls.Count)" }
+    $impGtAfter = Get-Content -LiteralPath $impGtFile -Raw
+    if ($impGtAfter -notmatch '(?m)^  public int I \{ get; set; \}') { throw "fallback: Import with '>' in Condition globalconfig indent_size=2 not applied: $impGtAfter" }
+    Write-Host "FALLBACK: Import with '>' in Condition used project mode and applied imported globalconfig"
+
+    # Case 1: EnableDefaultCompileItems=false and EnableDefaultItems=false -> project call, only included file changed.
+    foreach ($propName in @('EnableDefaultCompileItems', 'EnableDefaultItems')) {
+        $defProj = Join-Path $tempRoot ("NoDefault-" + $propName)
+        $null = New-Item -ItemType Directory -Force -Path $defProj
+        $defCsproj = Join-Path $defProj ("NoDefault-" + $propName + ".csproj")
+        Set-Content -LiteralPath $defCsproj -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <$propName>false</$propName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Included.cs" />
+  </ItemGroup>
+</Project>
+"@ -Encoding UTF8
+        $incFile = Join-Path $defProj 'Included.cs'
+        $incRaw = "namespace NoDefault;public class Included{public int X{get;set;}=1;}`n"
+        $notIncFile = Join-Path $defProj 'NotIncluded.cs'
+        $notIncRaw = "namespace NoDefault;public class NotIncluded{public int Y{get;set;}=2;}`n"
+        Set-Content -LiteralPath $incFile -Value $incRaw -Encoding UTF8 -NoNewline
+        Set-Content -LiteralPath $notIncFile -Value $notIncRaw -Encoding UTF8 -NoNewline
+        $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+        $null = Clear-LogFile $logFile
+        $defCmd = @(
+            ('*** Update File: ' + $incFile),
+            ('*** Update File: ' + $notIncFile)
+        ) -join "`n"
+        $defRes = Invoke-FormatOnEditHook -Cwd $defProj -CommandText $defCmd -StderrPath (Join-Path $tempRoot ("stderr-nodef-" + $propName + ".txt"))
+        if ($defRes.ExitCode -ne 0) { throw "fallback: hook exit code $($defRes.ExitCode) on $propName=false" }
+        $defCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+        if ($defCalls.Count -ne 1 -or ($defCalls[0].argv -contains '--folder')) { throw "fallback: expected 1 project call (no --folder) for $propName=false, got $($defCalls.Count)" }
+        $incAfter = Get-Content -LiteralPath $incFile -Raw
+        $notIncAfter = Get-Content -LiteralPath $notIncFile -Raw
+        if ($incAfter -eq $incRaw) { throw "fallback: included file was not formatted for $propName=false" }
+        if ($notIncAfter -ne $notIncRaw) { throw "fallback: non-included file was modified for $propName=false`: $notIncAfter" }
+        Write-Host "FALLBACK: $propName=false used project mode, formatted included file, and left other file alone"
+    }
+
+    # Case 2: Directory.Build.props importing parent with GetPathOfFileAbove -> --folder call and file changed.
+    $parentPropsRoot = Join-Path $tempRoot 'ParentPropsRoot'
+    $parentPropsProj = Join-Path $parentPropsRoot 'ChildProj'
+    $null = New-Item -ItemType Directory -Force -Path $parentPropsProj
+    Set-Content -LiteralPath (Join-Path $parentPropsRoot 'Directory.Build.props') -Value @"
+<Project>
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+"@ -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $parentPropsProj 'Directory.Build.props') -Value @"
+<Project>
+  <Import Project="`$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '`$(MSBuildThisFileDirectory)../'))" />
+</Project>
+"@ -Encoding UTF8
+    $ppCsproj = Join-Path $parentPropsProj 'ChildProj.csproj'
+    Set-Content -LiteralPath $ppCsproj -Value @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+</Project>
+"@ -Encoding UTF8
+    $ppFile = Join-Path $parentPropsProj 'Child.cs'
+    $ppRaw = "namespace ChildProj;public class Child{public int C{get;set;}=1;}`n"
+    Set-Content -LiteralPath $ppFile -Value $ppRaw -Encoding UTF8 -NoNewline
+    $null = Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+    $null = Clear-LogFile $logFile
+    $ppRes = Invoke-FormatOnEditHook -Cwd $parentPropsProj -CommandText ('*** Update File: ' + $ppFile) -StderrPath (Join-Path $tempRoot 'stderr-parent-props.txt')
+    if ($ppRes.ExitCode -ne 0) { throw "fallback: hook exit code $($ppRes.ExitCode) on GetPathOfFileAbove Directory.Build.props" }
+    $ppCalls = @(Get-DotnetFormatCalls -LogFile $logFile)
+    if ($ppCalls.Count -ne 1 -or -not ($ppCalls[0].argv -contains '--folder')) { throw "fallback: expected 1 --folder call for GetPathOfFileAbove Directory.Build.props, got $($ppCalls.Count)" }
+    $ppAfter = Get-Content -LiteralPath $ppFile -Raw
+    if ($ppAfter -eq $ppRaw) { throw "fallback: GetPathOfFileAbove Directory.Build.props file was not formatted" }
+    Write-Host "FALLBACK: GetPathOfFileAbove Directory.Build.props used --folder mode and formatted file"
 
     $success = $true
 } finally {
