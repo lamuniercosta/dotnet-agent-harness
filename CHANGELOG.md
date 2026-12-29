@@ -67,6 +67,7 @@ means a consuming repo's gates may start failing on code that previously passed.
 - **The mutation gate is invoked as `pwsh -NoProfile -File ./scripts/run-mutation.ps1`**, not `dotnet stryker --since:$(git merge-base HEAD origin/main)`, in the architect and verify skills, the architect-gate rule, the `mutation-analyst` and `gate-runner` agents, and the consumer `CLAUDE.md`/`AGENTS.md`. Stryker's `--since` filter measures nothing from a linked worktree, so an unscoped pipeline run could score another branch's code. Ported from LamuFlix.
 - **`install.ps1` merges into `stryker-config.json` instead of rebuilding it.** Only the keys the harness owns are rendered; `test-runner`, `ignore-methods`, `solution`, `project` and anything the team added survive a reinstall. The old behaviour deleted `test-runner` on every run, which left the mutation gate reporting `GATE NOT WIRED` for a gate that had been wired the day before.
 - **The shipped `stryker-config.json` and `dotnet-tools.json` templates move to Stryker 5.0.0 and ReSharper 2026.1.5.2**, and the Stryker template now names its runner (`vstest`) and sets `additional-timeout: 30000`.
+- **The shipped `dotnet-tools.json` template moves to Stryker 5.2.0.** 5.0.0 ignores `test-case-filter` with the `mtp` runner, so a narrowed mutation run still ran every test; 5.2.0 honours the filter. Repositories that already have `.config/dotnet-tools.json` keep their version, because `install-gates.ps1` skips an existing file: set `dotnet-stryker` to 5.2.0 there by hand and run `dotnet tool restore`.
 
 ### Fixed
 
