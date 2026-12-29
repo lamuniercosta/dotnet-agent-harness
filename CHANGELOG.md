@@ -48,6 +48,8 @@ means a consuming repo's gates may start failing on code that previously passed.
 
 ### Changed
 
+- **`run-gherkin-mutation.ps1` batches its baseline and mutation runs.** Scenarios are grouped into chunked `dotnet test` runs (baseline, then one mutated run with a per-scenario sentinel step) and results are matched back per scenario through TRX files. A scenario counts as killed in the batch only when its own sentinel appears in a Failed result for that scenario, and everything else is checked one by one exactly as before. A leftover `*.feature.mutation.bak` backup stops the gate instead of being overwritten.
+
 - **The Roslyn and complexity gates reuse one analyzer build when the tree has not changed.** `Invoke-AnalyzerBuild` in `_gate-common.ps1` caches the last successful build's output in the worktree's git directory and reuses it on the next gate run. Any difference in the tree forces a rebuild, as does an entry older than 60 minutes. Set `HARNESS_ANALYZER_REUSE=0` to switch reuse off. `Test-AnalyzerBuildReuse.ps1` covers the contract and is registered in CI.
 
 - **The `/verify` pipeline reuses its Phase 1 build in Phase 4 (InspectCode) and Phase 6 (property tests).** `run-property-tests.ps1` adds `-NoBuild`, passing `--no-build` to `dotnet test` and skipping its own build when the caller has just built the current code. `skills/verify/SKILL.md` passes `-NoBuild` to `run-jetbrains-inspectcode.ps1` (Phase 4) and `run-property-tests.ps1` (Phase 6) in the full-pipeline block only; standalone, refactor-gate, and post-edit runs omit the switch. `Test-PropertyGate.ps1` adds cases for `-NoBuild` on a fresh build and on missing `bin` folders (multi- and single-project, verifying exit 1).

@@ -148,6 +148,121 @@ Assert-Equal 'all VSTest metacharacters escaped' 'a\\b\(c\)d\&e\|f\=g\!h\~i' (Co
 Assert-Equal 'realistic scenario name with parens and &' 'Apply discount \(10%\) \& tax' (ConvertTo-VsTestFilterValue -Value 'Apply discount (10%) & tax')
 
 Write-Host ''
+Write-Host 'Batch helpers:'
+Assert-Equal 'sentinel text is per scenario' 'the mutation sentinel expectation must fail scenario-0003' (Get-MutationSentinelText -Index 3)
+$sentinelLines = Get-MutatedLines -Lines @('Scenario: S', '    Then something else') -SentinelText (Get-MutationSentinelText -Index 3)
+Assert-Equal 'custom sentinel replaces first Then' '    Then the mutation sentinel expectation must fail scenario-0003' $sentinelLines[1]
+
+# Two mutations in one file, the second with no Then (appended sentinel).
+$batchMutations = @(
+    [PSCustomObject]@{ Start = 2; End = 5; MutatedScenario = @(Get-MutatedLines -Lines $twoScenarios[2..5] -SentinelText (Get-MutationSentinelText -Index 1)) }
+    [PSCustomObject]@{ Start = 7; End = 10; MutatedScenario = @(Get-MutatedLines -Lines $twoScenarios[7..10] -SentinelText (Get-MutationSentinelText -Index 2)) }
+)
+$batchResult = @(Get-BatchMutatedFileLines -Lines $twoScenarios -Mutations $batchMutations)
+Assert-Equal 'batch mutation replaces first Then' '    Then the mutation sentinel expectation must fail scenario-0001' $batchResult[5]
+Assert-Equal 'batch mutation replaces later Then' '    Then the mutation sentinel expectation must fail scenario-0002' $batchResult[10]
+Assert-Equal 'batch mutation leaves other lines' 'Feature: Discount threshold' $batchResult[0]
+
+Write-Host ''
+Write-Host 'Filter chunking:'
+$chunks = @(Get-FilterChunks -Filters @('DisplayName~A', 'DisplayName~B'))
+Assert-Equal 'small filters join into one chunk' 'DisplayName~A|DisplayName~B' $chunks[0]
+Assert-Equal 'small filters make one chunk' 1 $chunks.Count
+$chunks = @(Get-FilterChunks -Filters @('aaaa', 'bbbb', 'cccc') -MaxCharacters 9)
+Assert-Equal 'chunks respect the limit' 'aaaa|bbbb' $chunks[0]
+Assert-Equal 'overflow starts a new chunk' 'cccc' $chunks[1]
+$chunks = @(Get-FilterChunks -Filters @('0123456789ABCDEF') -MaxCharacters 4)
+Assert-Equal 'oversize single filter emitted alone' '0123456789ABCDEF' $chunks[0]
+Assert-Equal 'no filters make no chunks' 0 @(Get-FilterChunks -Filters @()).Count
+
+Write-Host ''
+Write-Host 'Chunk membership:'
+$groups = @(Get-FilterChunkGroups -Filters @('DisplayName~A', 'DisplayName~B', 'DisplayName~C') -Items @('A', 'B', 'C') -MaxCharacters 27)
+Assert-Equal 'first chunk filter joins A and B' 'DisplayName~A|DisplayName~B' $groups[0].Filter
+Assert-Equal 'first chunk holds scenarios A and B' 'A,B' (@($groups[0].Items) -join ',')
+Assert-Equal 'second chunk holds scenario C only' 'C' (@($groups[1].Items) -join ',')
+Assert-Equal 'chunk groups count' 2 $groups.Count
+$groups = @(Get-FilterChunkGroups -Filters @('DisplayName~A', 'DisplayName~B') -Items @('A', 'B'))
+Assert-Equal 'one chunk holds both scenarios' 'A,B' (@($groups[0].Items) -join ',')
+
+Write-Host ''
+Write-Host 'TRX reading and matching:'
+$samples = @(
+    [PSCustomObject]@{ Name = 'Foo'; Outcome = 'Passed'; Message = ''; Output = '' }
+    [PSCustomObject]@{ Name = 'Foo bar'; Outcome = 'Passed'; Message = ''; Output = '' }
+    [PSCustomObject]@{ Name = 'Killed scenario'; Outcome = 'Failed'; Message = 'Step missing: the mutation sentinel expectation must fail scenario-0003'; Output = '' }
+    [PSCustomObject]@{ Name = 'Other failure'; Outcome = 'Failed'; Message = 'Assert.Equal failed'; Output = 'the mutation sentinel expectation must fail scenario-0004' }
+    [PSCustomObject]@{ Name = 'Outline scenario(total: 100)'; Outcome = 'Failed'; Message = 'the mutation sentinel expectation must fail scenario-0005'; Output = '' }
+)
+Assert-Equal 'exact name match only' 1 @(Get-TrxResultsForScenario -Results $samples -Name 'Foo').Count
+Assert-Equal 'outline row matches name plus (' 1 @(Get-TrxResultsForScenario -Results $samples -Name 'Outline scenario').Count
+Assert-Equal 'all Passed is a clear baseline' $true (Test-TrxBaselinePassed -Results $samples -Name 'Foo')
+Assert-Equal 'a Failed result is not a clear baseline' $false (Test-TrxBaselinePassed -Results $samples -Name 'Killed scenario')
+Assert-Equal 'no result is not a clear baseline' $false (Test-TrxBaselinePassed -Results $samples -Name 'Nope')
+Assert-Equal 'failed with own sentinel in message is killed' $true (Test-TrxKilled -Results $samples -Name 'Killed scenario' -SentinelText 'the mutation sentinel expectation must fail scenario-0003')
+Assert-Equal 'failed with sentinel in output is killed' $true (Test-TrxKilled -Results $samples -Name 'Other failure' -SentinelText 'the mutation sentinel expectation must fail scenario-0004')
+Assert-Equal 'failed for another reason is not killed' $false (Test-TrxKilled -Results $samples -Name 'Other failure' -SentinelText 'the mutation sentinel expectation must fail scenario-0003')
+Assert-Equal 'passed with sentinel text is not killed' $false (Test-TrxKilled -Results $samples -Name 'Foo' -SentinelText 'the mutation sentinel expectation must fail scenario-0003')
+Assert-Equal 'outline row failure with sentinel is killed' $true (Test-TrxKilled -Results $samples -Name 'Outline scenario' -SentinelText 'the mutation sentinel expectation must fail scenario-0005')
+Assert-Equal 'null results match nothing' 0 @(Get-TrxResultsForScenario -Results $null -Name 'Foo').Count
+
+$nonFailedSentinel = 'the mutation sentinel expectation must fail scenario-0006'
+$nonFailedSamples = @(
+    [PSCustomObject]@{ Name = 'NE'; Outcome = 'NotExecuted'; Message = $nonFailedSentinel; Output = '' }
+    [PSCustomObject]@{ Name = 'SK'; Outcome = 'Skipped'; Message = ''; Output = $nonFailedSentinel }
+    [PSCustomObject]@{ Name = 'IN'; Outcome = 'Inconclusive'; Message = $nonFailedSentinel; Output = '' }
+    [PSCustomObject]@{ Name = 'PA'; Outcome = 'Passed'; Message = $nonFailedSentinel; Output = '' }
+)
+Assert-Equal 'NotExecuted with sentinel text is not killed' $false (Test-TrxKilled -Results $nonFailedSamples -Name 'NE' -SentinelText $nonFailedSentinel)
+Assert-Equal 'Skipped with sentinel text is not killed' $false (Test-TrxKilled -Results $nonFailedSamples -Name 'SK' -SentinelText $nonFailedSentinel)
+Assert-Equal 'Inconclusive with sentinel text is not killed' $false (Test-TrxKilled -Results $nonFailedSamples -Name 'IN' -SentinelText $nonFailedSentinel)
+Assert-Equal 'Passed with sentinel text is not killed' $false (Test-TrxKilled -Results $nonFailedSamples -Name 'PA' -SentinelText $nonFailedSentinel)
+
+Write-Host ''
+Write-Host 'Case-sensitive TRX matching, case-insensitive duplicate counting:'
+$caseSamples = @(
+    [PSCustomObject]@{ Name = 'Foo'; Outcome = 'Passed'; Message = ''; Output = '' }
+    [PSCustomObject]@{ Name = 'foo'; Outcome = 'Failed'; Message = 'the mutation sentinel expectation must fail scenario-0009'; Output = '' }
+    [PSCustomObject]@{ Name = 'Outline scenario(total: 100)'; Outcome = 'Passed'; Message = ''; Output = '' }
+)
+Assert-Equal 'case-only pair: Foo matches only Foo' 1 @(Get-TrxResultsForScenario -Results $caseSamples -Name 'Foo').Count
+Assert-Equal 'case-only pair: foo matches only foo' 1 @(Get-TrxResultsForScenario -Results $caseSamples -Name 'foo').Count
+Assert-Equal 'case-only pair: Foo baseline is the Passed Foo only' $true (Test-TrxBaselinePassed -Results $caseSamples -Name 'Foo')
+Assert-Equal 'case-only pair: foo baseline is not Foo Passed result' $false (Test-TrxBaselinePassed -Results $caseSamples -Name 'foo')
+Assert-Equal 'outline name with different case does not match' 0 @(Get-TrxResultsForScenario -Results $caseSamples -Name 'outline scenario').Count
+Assert-Equal 'outline name with exact case still matches' 1 @(Get-TrxResultsForScenario -Results $caseSamples -Name 'Outline scenario').Count
+$nameCounts = Get-ScenarioNameCounts -Names @('Foo', 'foo', 'Bar')
+Assert-Equal 'case-only pair counted as duplicates for Foo' 2 $nameCounts['Foo']
+Assert-Equal 'case-only pair counted as duplicates for foo' 2 $nameCounts['foo']
+Assert-Equal 'unique name counted once' 1 $nameCounts['Bar']
+
+$trxDir = Join-Path ([System.IO.Path]::GetTempPath()) ("10wh-trx-test-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force $trxDir | Out-Null
+try {
+    $trxPath = Join-Path $trxDir 'sample.trx'
+    @'
+<?xml version="1.0" encoding="utf-8"?>
+<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Results>
+    <UnitTestResult testName="Foo" outcome="Passed"><Output><StdOut>ok</StdOut></Output></UnitTestResult>
+    <UnitTestResult testName="Killed scenario" outcome="Failed"><Output><ErrorInfo><Message>missing the mutation sentinel expectation must fail scenario-0003</Message></ErrorInfo></Output></UnitTestResult>
+  </Results>
+</TestRun>
+'@ | Set-Content -LiteralPath $trxPath -Encoding UTF8
+    $read = @(Read-TrxResults -Path $trxPath)
+    Assert-Equal 'TRX results read' 2 $read.Count
+    Assert-Equal 'TRX first name' 'Foo' $read[0].Name
+    Assert-Equal 'TRX message read' 'missing the mutation sentinel expectation must fail scenario-0003' $read[1].Message
+    $badPath = Join-Path $trxDir 'bad.trx'
+    Set-Content -LiteralPath $badPath -Value 'this is not xml' -Encoding UTF8
+    Assert-Equal 'unreadable TRX reads as null' $true ($null -eq (Read-TrxResults -Path $badPath))
+    Assert-Equal 'missing TRX reads as null' $true ($null -eq (Read-TrxResults -Path (Join-Path $trxDir 'absent.trx')))
+}
+finally {
+    Remove-Item -LiteralPath $trxDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host ''
 if ($failures -gt 0) {
     Write-Host "$failures of $checks checks FAILED." -ForegroundColor Red
     exit 1

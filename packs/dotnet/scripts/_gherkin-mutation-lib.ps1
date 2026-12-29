@@ -30,15 +30,27 @@ function Get-ScenarioLineRanges {
     return $ranges
 }
 
+function Get-MutationSentinelText {
+    <# One sentinel per scenario, so a failure in a batched run can be attributed
+       to the scenario that caused it. Zero-padded: scenario-0001 is not a
+       substring of scenario-0010. #>
+    param([int]$Index)
+
+    return ('the mutation sentinel expectation must fail scenario-{0:0000}' -f $Index)
+}
+
 function Get-MutatedLines {
-    param([string[]]$Lines)
+    param(
+        [string[]]$Lines,
+        [string]$SentinelText = 'the mutation sentinel expectation must fail'
+    )
 
     $result = @()
     $mutatedThen = $false
 
     foreach ($line in $Lines) {
         if (-not $mutatedThen -and $line -match '^\s*Then\s+') {
-            $result += '    Then the mutation sentinel expectation must fail'
+            $result += "    Then $SentinelText"
             $mutatedThen = $true
         }
         else {
@@ -47,7 +59,7 @@ function Get-MutatedLines {
     }
 
     if (-not $mutatedThen) {
-        $result += '    Then the mutation sentinel expectation must fail'
+        $result += "    Then $SentinelText"
     }
 
     return $result
@@ -78,6 +90,171 @@ function Get-MutatedFileLines {
     }
 
     return @($head + $MutatedScenario + $tail)
+}
+
+function Get-BatchMutatedFileLines {
+    <# Applies several scenario mutations to one file's lines. Mutations carry
+       Start/End (into the original lines) and MutatedScenario. Applied in
+       descending Start order so an appended sentinel (no Then) in a later
+       scenario cannot shift the ranges of an earlier one. #>
+    param(
+        [string[]]$Lines,
+        [object[]]$Mutations
+    )
+
+    $result = @($Lines)
+    foreach ($mutation in @($Mutations | Sort-Object Start -Descending)) {
+        $result = Get-MutatedFileLines -Lines $result -Start $mutation.Start -End $mutation.End -MutatedScenario $mutation.MutatedScenario
+    }
+
+    return @($result)
+}
+
+function Get-FilterChunkGroups {
+    <# Like Get-FilterChunks, but each chunk also carries the Items (aligned
+       parallel to Filters) that went into it, so the caller can attribute a
+       chunk-level outcome - a failed `dotnet test` exit code, a "no test
+       matches" message - to exactly the scenarios in that chunk. #>
+    param(
+        [string[]]$Filters,
+        [object[]]$Items = @(),
+        [int]$MaxCharacters = 6000
+    )
+
+    $groups = @()
+    $current = ''
+    $currentItems = @()
+    foreach ($index in 0..(@($Filters).Count - 1)) {
+        if ($index -lt 0 -or $Filters.Count -eq 0) { break }
+        $filter = $Filters[$index]
+        $item = if ($index -lt @($Items).Count) { $Items[$index] } else { $null }
+        if ($current -eq '') {
+            $current = $filter
+            $currentItems = @($item)
+        }
+        elseif ($current.Length + 1 + $filter.Length -le $MaxCharacters) {
+            $current = "$current|$filter"
+            $currentItems += $item
+        }
+        else {
+            $groups += [PSCustomObject]@{ Filter = $current; Items = @($currentItems) }
+            $current = $filter
+            $currentItems = @($item)
+        }
+    }
+
+    if ($current -ne '') {
+        $groups += [PSCustomObject]@{ Filter = $current; Items = @($currentItems) }
+    }
+    return $groups
+}
+
+function Get-FilterChunks {
+    <# Joins --filter values with '|' into chunks of at most MaxCharacters, so
+       the command line stays bounded however many scenarios there are. A
+       single filter longer than the limit is emitted alone: it cannot be
+       split without changing which tests it selects. #>
+    param(
+        [string[]]$Filters,
+        [int]$MaxCharacters = 6000
+    )
+
+    return @((Get-FilterChunkGroups -Filters $Filters -MaxCharacters $MaxCharacters) | ForEach-Object { $_.Filter })
+}
+
+function Get-ScenarioNameCounts {
+    <# Counts scenario names without case: a plain PowerShell hashtable is
+       case-insensitive, so 'Foo' and 'foo' share one entry and both count
+       as duplicates. Duplicates are always unclear in the batch baseline
+       even though TRX matching below is ordinal (case-sensitive). #>
+    param([string[]]$Names)
+
+    $counts = @{}
+    foreach ($name in @($Names)) {
+        if (-not $counts.ContainsKey($name)) { $counts[$name] = 0 }
+        $counts[$name]++
+    }
+    return $counts
+}
+
+function Read-TrxResults {
+    <# Reads UnitTestResult elements from a TRX file as Name/Outcome/Message/
+       Output objects. Returns $null when the file is missing or unreadable -
+       the caller must treat that as "no evidence", never as a pass. Element
+       lookup by local-name so the TRX default namespace does not matter. #>
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+
+    try {
+        $xml = [xml](Get-Content -LiteralPath $Path -Raw)
+    }
+    catch {
+        return $null
+    }
+
+    $results = @()
+    foreach ($node in @($xml.SelectNodes("//*[local-name()='UnitTestResult']"))) {
+        $messageNode = $node.SelectSingleNode("*[local-name()='Output']/*[local-name()='ErrorInfo']/*[local-name()='Message']")
+        $message = if ($messageNode) { $messageNode.InnerText } else { '' }
+        $outputNode = $node.SelectSingleNode("*[local-name()='Output']")
+        $output = if ($outputNode) { $outputNode.InnerText } else { '' }
+        $results += [PSCustomObject]@{
+            Name    = $node.GetAttribute('testName')
+            Outcome = $node.GetAttribute('outcome')
+            Message = $message
+            Output  = $output
+        }
+    }
+
+    return $results
+}
+
+function Get-TrxResultsForScenario {
+    <# Strict, ordinal match: display name equal to the scenario name, or the
+       name followed by '(' for Scenario Outline rows. A substring match would
+       credit 'Foo' with the result of 'Foo bar', and a case-insensitive match
+       would credit 'Foo' with the result of 'foo' - both must not match. #>
+    param(
+        $Results,
+        [string]$Name
+    )
+
+    if ($null -eq $Results) { return @() }
+    return @($Results | Where-Object {
+        $_.Name -ceq $Name -or $_.Name.StartsWith("$Name(", [StringComparison]::Ordinal)
+    })
+}
+
+function Test-TrxBaselinePassed {
+    <# A scenario passes the batch baseline only with at least one matched
+       result and every matched result Passed. #>
+    param(
+        $Results,
+        [string]$Name
+    )
+
+    $matched = @(Get-TrxResultsForScenario -Results $Results -Name $Name)
+    if ($matched.Count -eq 0) { return $false }
+    return (@($matched | Where-Object { $_.Outcome -ne 'Passed' }).Count -eq 0)
+}
+
+function Test-TrxKilled {
+    <# Killed in the batch only with proof: a Failed result for this scenario
+       whose message or output contains this scenario's sentinel step text. #>
+    param(
+        $Results,
+        [string]$Name,
+        [string]$SentinelText
+    )
+
+    foreach ($result in @(Get-TrxResultsForScenario -Results $Results -Name $Name)) {
+        if ($result.Outcome -ne 'Failed') { continue }
+        $text = "$($result.Message)`n$($result.Output)"
+        if ($text.IndexOf($SentinelText, [StringComparison]::Ordinal) -ge 0) { return $true }
+    }
+
+    return $false
 }
 
 function ConvertTo-VsTestFilterValue {
