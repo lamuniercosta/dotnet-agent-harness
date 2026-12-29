@@ -6,7 +6,7 @@
 #
 # Worktree-safe replacement for `dotnet stryker --since`:
 # In Stryker 4.16.0 the built-in `since` filter resolved linked git worktrees to the
-# main checkout and measured nothing; it has not been re-verified on 5.0.0, so it stays
+# main checkout and measured nothing; it has not been re-verified on 5.2.0, so it stays
 # disabled. This script discovers changed production files via git merge-base, maps them
 # to project-relative mutate globs, generates temporary configs in the system temp
 # directory with since disabled, and executes Stryker sequentially per project.
