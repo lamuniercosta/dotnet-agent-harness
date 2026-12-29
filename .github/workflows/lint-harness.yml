@@ -508,8 +508,8 @@ jobs:
           fi
           echo "Task-branch test script harness.yml cleanup uses Join-Path."
 
-  self-tests:
-    name: PowerShell self-tests (${{ matrix.os }})
+  self-tests-analyzer-reuse:
+    name: PowerShell self-tests - analyzer reuse (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     permissions:
@@ -536,6 +536,221 @@ jobs:
       # requires an actual build. The SKIPPED half returns before any build,
       # and the InspectCode wiring check reads the tool manifest rather than
       # the restored tool, so no `dotnet tool restore` is needed here.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '8.0.x'
+
+      # A verify pass runs both analyzer gates on the same files. The second
+      # gate must reuse the first build's output only while every build input
+      # is unchanged, and must rebuild after any edit, threshold swap, or
+      # expired/corrupt cache entry.
+      - name: Analyzer build output is reused only when inputs are unchanged
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-AnalyzerBuildReuse.ps1
+
+  self-tests-scoped-build:
+    name: PowerShell self-tests - scoped build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+
+    # Matrix rationale: see self-tests-analyzer-reuse.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      # .NET setup rationale: see self-tests-analyzer-reuse.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '8.0.x'
+
+      # The Roslyn and complexity gates rebuild only the projects that own the
+      # target files, falling back to a full solution build when ownership is
+      # unknown or a scoped step fails. Runs the real gates in temp solutions and
+      # compares them with the full-build gates from a pinned commit, which is
+      # why this job needs the full history.
+      - name: Scoped analyzer build matches full-build diagnostics
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-ScopedAnalyzerBuild.ps1
+
+  self-tests-format-hook:
+    name: PowerShell self-tests - format hook (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+
+    # Matrix rationale: see self-tests-analyzer-reuse.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      # .NET setup rationale: see self-tests-analyzer-reuse.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '8.0.x'
+
+      # Both directions. A scanner that matches nothing looks exactly like a
+      # clean codebase, and one that matches everything gets switched off.
+      - name: Secret scanner fires, and stays quiet on look-alikes
+        shell: pwsh
+        run: ./hooks/Test-SecretScan.ps1
+
+      - name: Codex gate nudge remains advisory
+        shell: pwsh
+        run: ./hooks/Test-GateNudge.ps1
+
+      - name: Format-on-edit batch test
+        shell: pwsh
+        run: ./hooks/Test-FormatOnEditBatch.ps1
+
+  self-tests-mutation-web:
+    name: PowerShell self-tests - mutation & web (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+
+    # Matrix rationale: see self-tests-analyzer-reuse.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      # .NET setup rationale: see self-tests-analyzer-reuse.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '8.0.x'
+
+      # The gate crashed on the last scenario of every feature file and had
+      # never run; these are the cases that broke, asserted against canned
+      # content with no Reqnroll and no build.
+      - name: Gherkin mutation reassembles feature files losslessly
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-GherkinMutation.ps1
+
+      # The selector decides which test classes a narrowed mutation run starts
+      # with, so its C# parsing and its full-suite fallbacks are the contract.
+      # Canned source in a temp repo: no solution, no restore, no Stryker.
+      - name: Mutation test selector reads C# as documented
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-MutationTestSelection.ps1
+
+      # The code-mutation gate decides a repo's verdict from a diff, so its
+      # classification cases (scope-empty vs NOT APPLICABLE vs FAILED) are the
+      # contract, not an implementation detail. The suite synthesises its own git
+      # repository and stub `dotnet`, so it needs no solution and no restore.
+      - name: Mutation gate classifies and evaluates as documented
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-RunMutation.ps1
+
+      # The web gate runs its four steps at once, so the contract to pin is
+      # overlap without interleaved output, and every failure named at once.
+      # Fake node steps in a temp repo: no install, no real frontend tooling.
+      - name: Web gate runs its steps in parallel without interleaving
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-WebGates.ps1
+
+  self-tests-property-install:
+    name: PowerShell self-tests - property & install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+
+    # Matrix rationale: see self-tests-analyzer-reuse.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      # .NET setup rationale: see self-tests-analyzer-reuse.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '8.0.x'
+
+      # Both directions again. Overwriting extensions.yml unconditionally
+      # disables any registered Spec Kit extension silently, and refusing to
+      # write it at all means the pipeline chaining never installs.
+      - name: Spec Kit extensions.yml is written, refreshed, or left alone
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-SpecKitExtension.ps1
+
+      # CLAUDE.md's @imports are the only route by which Claude Code reaches the
+      # rules in .cursor/rules. Both repos that adopted the harness had their own
+      # CLAUDE.md, so the imports were never added and no rule loaded at all -
+      # silently, because a missing import is indistinguishable from a quiet rule.
+      - name: Host agents, CLAUDE.md imports, and constitution are rendered, not just described
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-InstallArtifacts.ps1
+
+      # The property gate shares one build across multiple test projects and runs
+      # each project's tests with --no-build in parallel. The stale-dll check and
+      # the per-project fallback need real xUnit projects and a real build.
+      - name: Property gate builds once and keeps per-project results
+        shell: pwsh
+        run: ./packs/dotnet/scripts/Test-PropertyGate.ps1
+
+      - name: install.ps1 -WhatIf writes nothing
+        shell: pwsh
+        run: |
+          $target = Join-Path ([System.IO.Path]::GetTempPath()) 'whatif-check'
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
+          ./install.ps1 $target -WhatIf | Out-Null
+          $written = @(Get-ChildItem $target -Recurse -File -Force)
+          if ($written.Count -gt 0) {
+            Write-Host "::error::-WhatIf wrote $($written.Count) file(s)"
+            exit 1
+          }
+          Write-Host '-WhatIf wrote nothing, as promised.'
+
+  self-tests:
+    name: PowerShell self-tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+
+    # Matrix rationale: see self-tests-analyzer-reuse.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      # .NET setup rationale: see self-tests-analyzer-reuse.
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: '8.0.x'
@@ -599,20 +814,6 @@ jobs:
         run: |
           if git grep -rn OPENROUTER_API_KEY -- ':!.github/workflows/' ':!CLAUDE.md' ':!docs/'; then echo FAIL; exit 1; fi
 
-      # Both directions. A scanner that matches nothing looks exactly like a
-      # clean codebase, and one that matches everything gets switched off.
-      - name: Secret scanner fires, and stays quiet on look-alikes
-        shell: pwsh
-        run: ./hooks/Test-SecretScan.ps1
-
-      - name: Codex gate nudge remains advisory
-        shell: pwsh
-        run: ./hooks/Test-GateNudge.ps1
-
-      - name: Format-on-edit batch test
-        shell: pwsh
-        run: ./hooks/Test-FormatOnEditBatch.ps1
-
       - name: harness.yml parser rejects malformed config
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-HarnessConfig.ps1
@@ -621,38 +822,6 @@ jobs:
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-SolutionResolver.ps1
 
-      # The Roslyn and complexity gates rebuild only the projects that own the
-      # target files, falling back to a full solution build when ownership is
-      # unknown or a scoped step fails. Runs the real gates in temp solutions and
-      # compares them with the full-build gates from a pinned commit, which is
-      # why this job needs the full history.
-      - name: Scoped analyzer build matches full-build diagnostics
-        shell: pwsh
-        run: ./packs/dotnet/scripts/Test-ScopedAnalyzerBuild.ps1
-
-      # A verify pass runs both analyzer gates on the same files. The second
-      # gate must reuse the first build's output only while every build input
-      # is unchanged, and must rebuild after any edit, threshold swap, or
-      # expired/corrupt cache entry.
-      - name: Analyzer build output is reused only when inputs are unchanged
-        shell: pwsh
-        run: ./packs/dotnet/scripts/Test-AnalyzerBuildReuse.ps1
-
-      # Both directions again. Overwriting extensions.yml unconditionally
-      # disables any registered Spec Kit extension silently, and refusing to
-      # write it at all means the pipeline chaining never installs.
-      - name: Spec Kit extensions.yml is written, refreshed, or left alone
-        shell: pwsh
-        run: ./packs/dotnet/scripts/Test-SpecKitExtension.ps1
-
-      # CLAUDE.md's @imports are the only route by which Claude Code reaches the
-      # rules in .cursor/rules. Both repos that adopted the harness had their own
-      # CLAUDE.md, so the imports were never added and no rule loaded at all -
-      # silently, because a missing import is indistinguishable from a quiet rule.
-      - name: Host agents, CLAUDE.md imports, and constitution are rendered, not just described
-        shell: pwsh
-        run: ./packs/dotnet/scripts/Test-InstallArtifacts.ps1
-
       # Prose may quote a threshold, but only next to its key and only if the
       # number is right. Docs quoting a stale threshold is how a team ends up
       # believing the bar is 6 while the gate enforces 10.
@@ -660,45 +829,9 @@ jobs:
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-ThresholdDocs.ps1
 
-      # The gate crashed on the last scenario of every feature file and had
-      # never run; these are the cases that broke, asserted against canned
-      # content with no Reqnroll and no build.
-      - name: Gherkin mutation reassembles feature files losslessly
-        shell: pwsh
-        run: ./packs/dotnet/scripts/Test-GherkinMutation.ps1
-
-      # The selector decides which test classes a narrowed mutation run starts
-      # with, so its C# parsing and its full-suite fallbacks are the contract.
-      # Canned source in a temp repo: no solution, no restore, no Stryker.
-      - name: Mutation test selector reads C# as documented
-        shell: pwsh
-        run: ./packs/dotnet/scripts/Test-MutationTestSelection.ps1
-
-      # The code-mutation gate decides a repo's verdict from a diff, so its
-      # classification cases (scope-empty vs NOT APPLICABLE vs FAILED) are the
-      # contract, not an implementation detail. The suite synthesises its own git
-      # repository and stub `dotnet`, so it needs no solution and no restore.
-      - name: Mutation gate classifies and evaluates as documented
-        shell: pwsh
-        run: ./packs/dotnet/scripts/Test-RunMutation.ps1
-
-      # The web gate runs its four steps at once, so the contract to pin is
-      # overlap without interleaved output, and every failure named at once.
-      # Fake node steps in a temp repo: no install, no real frontend tooling.
-      - name: Web gate runs its steps in parallel without interleaving
-        shell: pwsh
-        run: ./packs/dotnet/scripts/Test-WebGates.ps1
-
       - name: Task branch helpers never push through a protected upstream
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-TaskBranchScripts.ps1
-
-      # The property gate shares one build across multiple test projects and runs
-      # each project's tests with --no-build in parallel. The stale-dll check and
-      # the per-project fallback need real xUnit projects and a real build.
-      - name: Property gate builds once and keeps per-project results
-        shell: pwsh
-        run: ./packs/dotnet/scripts/Test-PropertyGate.ps1
 
       # Both directions. A gate that always skips is indistinguishable from one
       # that correctly skips, so every SKIPPED assertion is paired with a case
@@ -706,19 +839,6 @@ jobs:
       - name: Gates honour the 0/1/2 exit contract
         shell: pwsh
         run: ./packs/dotnet/scripts/Test-GateExitContract.ps1
-
-      - name: install.ps1 -WhatIf writes nothing
-        shell: pwsh
-        run: |
-          $target = Join-Path ([System.IO.Path]::GetTempPath()) 'whatif-check'
-          New-Item -ItemType Directory -Force -Path $target | Out-Null
-          ./install.ps1 $target -WhatIf | Out-Null
-          $written = @(Get-ChildItem $target -Recurse -File -Force)
-          if ($written.Count -gt 0) {
-            Write-Host "::error::-WhatIf wrote $($written.Count) file(s)"
-            exit 1
-          }
-          Write-Host '-WhatIf wrote nothing, as promised.'
 
       # DEV-260: scripts/local self-tests are parked pending DEV-253-259 relocation to maestri-toolkit; set RUN_LOCAL_SELF_TESTS=true to run them.
       - name: Context-floor reporter self-tests
@@ -735,6 +855,12 @@ jobs:
         if: ${{ vars.RUN_LOCAL_SELF_TESTS == 'true' }}
         shell: pwsh
         run: ./scripts/local/Test-BaselineGuard.ps1
+
+      # The shell fast path must answer exactly what guard.ps1 answers; this
+      # needs bash (and dash where present) on both OSes in the matrix.
+      - name: Quick-allow shell fast path matches the PowerShell hooks
+        shell: pwsh
+        run: ./hooks/Test-QuickAllow.ps1
 
   secrets:
     name: gitleaks

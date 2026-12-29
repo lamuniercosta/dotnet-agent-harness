@@ -4,7 +4,8 @@
 
   Keeps the working tree formatted as the agent works, so `dotnet format
   --verify-no-changes` (verify phase 8) does not fail at the end of a session
-  over whitespace nobody chose.
+  over whitespace nobody chose. It fixes whitespace only; style fixes stay
+  with `dotnet format --verify-no-changes` in `/verify` phase 8 and CI.
 
   Non-blocking by design: always exits 0. A formatter that can fail a turn is a
   formatter that gets disabled.
@@ -23,6 +24,9 @@ function Allow {
     exit 0
 }
 
+# Hosts send the payload as UTF-8 JSON; a Windows child inheriting an OEM
+# console code page would mojibake non-ASCII paths and skip those files.
+try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
 $raw = [Console]::In.ReadToEnd()
 if ([string]::IsNullOrWhiteSpace($raw)) { Allow }
 
@@ -124,28 +128,113 @@ if (-not $dotnetRunner) {
     $dotnetRunner = $dotnetApp.Source
 }
 
-foreach ($kvp in $filesByProject.GetEnumerator()) {
-    $project = $kvp.Key
-    $includeFiles = @($kvp.Value)
-
-    # --include scopes the run to the edited files; formatting the whole
-    # project on every keystroke would be unusably slow on a large solution.
-    $global:LASTEXITCODE = $null
-    $projectDir = Split-Path -Parent $project
-    $includeRelFiles = foreach ($f in $includeFiles) {
-        [System.IO.Path]::GetRelativePath($projectDir, $f)
+function Test-HasPreprocessorIf {
+    param([string]$FilePath)
+    try {
+        $text = [System.IO.File]::ReadAllText($FilePath)
+        return ($text -match '(?m)^\s*#\s*(if|elif)\b')
+    } catch {
+        return $true
     }
-    $dotnetArgs = @('format', $project, '--include') + $includeRelFiles + @('--verbosity', 'quiet')
+}
+
+function Test-BuildFileRequiresProjectMode {
+    param([string]$BuildFilePath)
+    try {
+        $text = [System.IO.File]::ReadAllText($BuildFilePath)
+    } catch {
+        return $true
+    }
+    if ($text -match 'GlobalAnalyzerConfigFiles') { return $true }
+    if (($text -match '(?is)<\s*Compile\b') -and ($text -match '(?is)\bRemove\s*=')) { return $true }
+    if ($text -match '\b(EnableDefaultCompileItems|EnableDefaultItems)\b') { return $true }
+    $withoutHarmlessImports = [regex]::Replace(
+        $text,
+        '(?is)<\s*Import\b[^>]*\bProject\s*=\s*(?:"[^"]*GetPathOfFileAbove[^"]*"|''[^'']*GetPathOfFileAbove[^'']*'')[^>]*>',
+        ''
+    )
+    if ($withoutHarmlessImports -match '(?is)<\s*Import\b') { return $true }
+    return $false
+}
+
+function Test-HasGlobalConfig {
+    param([string]$ProjectPath, [string[]]$Files)
+    if (Test-BuildFileRequiresProjectMode -BuildFilePath $ProjectPath) { return $true }
+
+    $checkedDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in $Files) {
+        $d = [System.IO.Path]::GetDirectoryName($f)
+        while ($d -and $checkedDirs.Add($d)) {
+            if (Test-Path -LiteralPath (Join-Path $d '.globalconfig') -PathType Leaf) { return $true }
+            $parent = [System.IO.Path]::GetDirectoryName($d)
+            if ($parent -eq $d) { break }
+            $d = $parent
+        }
+    }
+
+    $pd = [System.IO.Path]::GetDirectoryName($ProjectPath)
+    while ($pd) {
+        foreach ($name in @('Directory.Build.props', 'Directory.Build.targets')) {
+            $candidate = Join-Path $pd $name
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                if (Test-BuildFileRequiresProjectMode -BuildFilePath $candidate) { return $true }
+            }
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($pd)
+        if ($parent -eq $pd) { break }
+        $pd = $parent
+    }
+    return $false
+}
+
+function Invoke-DotnetFormat {
+    param([string]$Runner, [string]$WorkDir, [string[]]$FormatArgs, [string]$Project)
+    $global:LASTEXITCODE = $null
     $origLocation = Get-Location
     try {
-        Set-Location -LiteralPath $projectDir
-        & $dotnetRunner @dotnetArgs 1>$null 2>$null
+        Set-Location -LiteralPath $WorkDir
+        & $Runner @FormatArgs 1>$null 2>$null
     } finally {
         Set-Location -LiteralPath $origLocation
     }
     $exit = $LASTEXITCODE
     if ($null -ne $exit -and $exit -ne 0) {
-        [Console]::Error.WriteLine("format-on-edit: dotnet format failed for $project (exit $exit)")
+        [Console]::Error.WriteLine("format-on-edit: dotnet format failed for $Project (exit $exit)")
+    }
+}
+
+foreach ($kvp in $filesByProject.GetEnumerator()) {
+    $project = $kvp.Key
+    $includeFiles = @($kvp.Value)
+    $projectDir = Split-Path -Parent $project
+
+    # --include scopes the run to the edited files; formatting the whole
+    # project on every keystroke would be unusably slow on a large solution.
+    # --folder skips MSBuild, so fall back to the project when preprocessor
+    # branches or a global config can change the result.
+    if (Test-HasGlobalConfig -ProjectPath $project -Files $includeFiles) {
+        $projectRelFiles = foreach ($f in $includeFiles) { [System.IO.Path]::GetRelativePath($projectDir, $f) }
+        $folderRelFiles = @()
+    } else {
+        $projectRelFiles = [System.Collections.Generic.List[string]]::new()
+        $folderRelFiles = [System.Collections.Generic.List[string]]::new()
+        foreach ($f in $includeFiles) {
+            $rel = [System.IO.Path]::GetRelativePath($projectDir, $f)
+            if (Test-HasPreprocessorIf -FilePath $f) {
+                [void]$projectRelFiles.Add($rel)
+            } else {
+                [void]$folderRelFiles.Add($rel)
+            }
+        }
+    }
+
+    if (@($folderRelFiles).Count -gt 0) {
+        $dotnetArgs = @('format', 'whitespace', $projectDir, '--folder', '--include') + @($folderRelFiles) + @('--verbosity', 'quiet')
+        Invoke-DotnetFormat -Runner $dotnetRunner -WorkDir $projectDir -FormatArgs $dotnetArgs -Project $project
+    }
+    if (@($projectRelFiles).Count -gt 0) {
+        $dotnetArgs = @('format', 'whitespace', $project, '--include') + @($projectRelFiles) + @('--verbosity', 'quiet')
+        Invoke-DotnetFormat -Runner $dotnetRunner -WorkDir $projectDir -FormatArgs $dotnetArgs -Project $project
     }
 }
 

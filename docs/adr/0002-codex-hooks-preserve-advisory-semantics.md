@@ -23,6 +23,11 @@ explicit Codex output contract when invoked by the Codex adapter.
   and can make a successful edit appear to have failed.
 - `format-on-edit.ps1` is silent on success, logs failure to stderr, and always exits 0.
 
+Claude Code additionally sources `quick-allow.sh` in front of these commands;
+it only answers payloads `guard.ps1` would allow anyway and otherwise hands
+the payload to the same scripts, so these contracts are unchanged. Codex does
+not use the fast path.
+
 The output-contract switch is explicit rather than inferred from a generic
 `prompt`, `tool_name`, or `tool_input` field. Other hosts use the same field names,
 so inference could silently change their behavior.
