@@ -138,14 +138,28 @@ function Test-HasPreprocessorIf {
     }
 }
 
-function Test-HasGlobalConfig {
-    param([string]$ProjectPath, [string[]]$Files)
+function Test-BuildFileRequiresProjectMode {
+    param([string]$BuildFilePath)
     try {
-        $projText = [System.IO.File]::ReadAllText($ProjectPath)
-        if ($projText -match 'GlobalAnalyzerConfigFiles') { return $true }
+        $text = [System.IO.File]::ReadAllText($BuildFilePath)
     } catch {
         return $true
     }
+    if ($text -match 'GlobalAnalyzerConfigFiles') { return $true }
+    if (($text -match '(?is)<\s*Compile\b') -and ($text -match '(?is)\bRemove\s*=')) { return $true }
+    if ($text -match '\b(EnableDefaultCompileItems|EnableDefaultItems)\b') { return $true }
+    $withoutHarmlessImports = [regex]::Replace(
+        $text,
+        '(?is)<\s*Import\b[^>]*\bProject\s*=\s*(?:"[^"]*GetPathOfFileAbove[^"]*"|''[^'']*GetPathOfFileAbove[^'']*'')[^>]*>',
+        ''
+    )
+    if ($withoutHarmlessImports -match '(?is)<\s*Import\b') { return $true }
+    return $false
+}
+
+function Test-HasGlobalConfig {
+    param([string]$ProjectPath, [string[]]$Files)
+    if (Test-BuildFileRequiresProjectMode -BuildFilePath $ProjectPath) { return $true }
 
     $checkedDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($f in $Files) {
@@ -163,11 +177,7 @@ function Test-HasGlobalConfig {
         foreach ($name in @('Directory.Build.props', 'Directory.Build.targets')) {
             $candidate = Join-Path $pd $name
             if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                try {
-                    if ([System.IO.File]::ReadAllText($candidate) -match 'GlobalAnalyzerConfigFiles') { return $true }
-                } catch {
-                    return $true
-                }
+                if (Test-BuildFileRequiresProjectMode -BuildFilePath $candidate) { return $true }
             }
         }
         $parent = [System.IO.Path]::GetDirectoryName($pd)

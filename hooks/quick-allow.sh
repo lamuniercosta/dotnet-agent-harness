@@ -27,7 +27,7 @@ _quick_allow_main() {
     local allow=0 expected_sha="" expected_sha_crlf="" payload="" hook_file actual_sha low tn_rest head after s re_esc re_rm rc jstr jnum jprim jkv jobj jval jhead
     case "$HOOK" in
         guard) expected_sha="0b260434b67c1cc412d01733b71cad301fa89577b09161114a1c8b749ee7868b"; expected_sha_crlf="53e707d2220cd463001f4516cc31ecb3711ca44337ee8c2a25c990016819f9bb" ;;
-        format-on-edit) expected_sha="b82630da35436d6efcc7625f9820350966c583ff9d26dd7e9a102ee33576eb27"; expected_sha_crlf="f6952033c854e00fce0c2723440f105ad865f6ccf517290de24fa1c869762baa" ;;
+        format-on-edit) expected_sha="beb737f8971a9b8ec384c9d970e9e31d921b5d1f2341cba3ec3115a13bca7424"; expected_sha_crlf="938c0ab4e84b704d692a1fa33aa1e1fd3eb6e5bef880143ff11bb80ced899e5a" ;;
         gate-nudge) expected_sha="016d42ed885929c6ab807839bdd3ce5d7cda5fd599242e219954d50fea23fc18"; expected_sha_crlf="dc17a1a2029b21101674802f4c75a2cd179bfee9dd83ad45181ee71723eeded1" ;;
         *) expected_sha=""; expected_sha_crlf="" ;;
     esac
