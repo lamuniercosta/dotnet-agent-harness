@@ -856,6 +856,12 @@ jobs:
         shell: pwsh
         run: ./scripts/local/Test-BaselineGuard.ps1
 
+      # The shell fast path must answer exactly what guard.ps1 answers; this
+      # needs bash (and dash where present) on both OSes in the matrix.
+      - name: Quick-allow shell fast path matches the PowerShell hooks
+        shell: pwsh
+        run: ./hooks/Test-QuickAllow.ps1
+
   secrets:
     name: gitleaks
     runs-on: ubuntu-latest

@@ -281,6 +281,21 @@ function Select-ConsumerHookEntry {
     return $Entry
 }
 
+# The exact Claude hook commands from before quick-allow.sh existed. Merge
+# only removes a consumer entry whose command text equals the new template
+# command, so without this list an upgraded repo would keep the old command
+# AND gain the new one, and every hook would run twice. These three literal
+# strings are harness-owned when merging; a command that differs in any way
+# belongs to the user and must stay.
+$script:LegacyClaudeHookCommands = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+foreach ($legacyCommand in @(
+    'pwsh -NoProfile -ExecutionPolicy Bypass -File "$CLAUDE_PROJECT_DIR/scripts/hooks/guard.ps1"',
+    'pwsh -NoProfile -ExecutionPolicy Bypass -File "$CLAUDE_PROJECT_DIR/scripts/hooks/format-on-edit.ps1"',
+    'pwsh -NoProfile -ExecutionPolicy Bypass -File "$CLAUDE_PROJECT_DIR/scripts/hooks/gate-nudge.ps1"'
+)) {
+    [void]$script:LegacyClaudeHookCommands.Add((ConvertTo-NormalizedHookCommand $legacyCommand))
+}
+
 function Merge-HarnessHooks {
     param($ConsumerHooks, $TemplateHooks)
     $result = [ordered]@{}
@@ -303,6 +318,20 @@ function Merge-HarnessHooks {
             $consumerEntries = @($ConsumerHooks[$event])
         }
         $templateCommands = Get-HookCommandSet $templateEntries
+        # The pre-quick-allow Claude commands are harness-owned, but only for
+        # the Claude template (the one whose commands carry quick-allow.sh).
+        # Get-HookCommandSet returns through the pipeline, so a one-command
+        # template arrives here as a scalar string: rebind to a HashSet before
+        # adding. Other hosts' merges keep the existing behaviour untouched.
+        if (((ConvertTo-Json -InputObject @($templateEntries) -Depth 10 -Compress) -match 'quick-allow\.sh')) {
+            if ($null -eq $templateCommands) {
+                $templateCommands = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            }
+            elseif ($templateCommands -isnot [System.Collections.Generic.HashSet[string]]) {
+                $templateCommands = [System.Collections.Generic.HashSet[string]]::new([string[]]@($templateCommands), [System.StringComparer]::Ordinal)
+            }
+            foreach ($legacyCommand in $script:LegacyClaudeHookCommands) { [void]$templateCommands.Add($legacyCommand) }
+        }
         $preserved = [System.Collections.Generic.List[object]]::new()
         foreach ($entry in $consumerEntries) {
             $kept = Select-ConsumerHookEntry -Entry $entry -TemplateCommands $templateCommands
@@ -813,6 +842,17 @@ if ($null -eq $config) {
 Copy-Tree (Join-Path $harnessRoot 'skills') (Join-Path $TargetRepo '.claude/skills') 'skills -> .claude/skills (both platforms read this)'
 Install-AgentProfiles
 Copy-Tree (Join-Path $harnessRoot 'hooks') (Join-Path $TargetRepo 'scripts/hooks') 'hooks -> scripts/hooks'
+# quick-allow.sh is sourced by dash/bash, where CRLF endings break the parse
+# (and on dash a parse error reads as "block"). Copy-Tree copies bytes, so a
+# CRLF checkout of the harness would ship CRLF; normalise the installed copy.
+$installedQuickAllow = Join-Path $TargetRepo 'scripts/hooks/quick-allow.sh'
+if ((Test-Path -LiteralPath $installedQuickAllow) -and $PSCmdlet.ShouldProcess($installedQuickAllow, 'normalise quick-allow.sh line endings to LF')) {
+    $quickAllowText = [System.IO.File]::ReadAllText($installedQuickAllow)
+    if ($quickAllowText.Contains("`r")) {
+        $quickAllowLf = $quickAllowText -replace "`r`n", "`n" -replace "`r", "`n"
+        [System.IO.File]::WriteAllText($installedQuickAllow, $quickAllowLf, [System.Text.UTF8Encoding]::new($false))
+    }
+}
 
 if ($Platform -in @('codex', 'all')) {
     $codexSkills = Join-Path $TargetRepo '.agents/skills'
